@@ -16,17 +16,24 @@ import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
 import java.util.TimeZone;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
 
@@ -42,6 +49,8 @@ import org.springframework.util.CollectionUtils;
 import org.springframework.web.client.RestTemplate;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import javax.security.auth.login.FailedLoginException;
@@ -58,6 +67,15 @@ import com.avispl.symphony.api.dal.dto.monitor.aggregator.AggregatedDevice;
 import com.avispl.symphony.api.dal.error.CommandFailureException;
 import com.avispl.symphony.api.dal.monitor.Monitorable;
 import com.avispl.symphony.api.dal.monitor.aggregator.Aggregator;
+import com.avispl.symphony.api.dal.monitor.aggregator.HostPolled;
+import com.avispl.symphony.api.dal.monitor.aggregator.PollContext;
+import com.avispl.symphony.api.dal.monitor.aggregator.PollResult;
+import com.avispl.symphony.api.dal.webhook.DigestPlan;
+import com.avispl.symphony.api.dal.webhook.WebhookEnabled;
+import com.avispl.symphony.api.dal.webhook.WebhookEvent;
+import com.avispl.symphony.api.dal.webhook.WebhookReceiver;
+import com.avispl.symphony.api.dal.webhook.WebhookReply;
+import com.avispl.symphony.api.dal.webhook.WebhookRequest;
 import com.avispl.symphony.dal.aggregator.parser.AggregatedDeviceProcessor;
 import com.avispl.symphony.dal.aggregator.parser.PropertiesMapping;
 import com.avispl.symphony.dal.aggregator.parser.PropertiesMappingParser;
@@ -67,6 +85,8 @@ import com.avispl.symphony.dal.communicator.aggregator.properties.PropertyNameCo
 import com.avispl.symphony.dal.communicator.aggregator.settings.Setting;
 import com.avispl.symphony.dal.communicator.aggregator.settings.ZoomRoomsSetting;
 import com.avispl.symphony.dal.communicator.aggregator.status.RoomStatusProcessor;
+import com.avispl.symphony.dal.communicator.aggregator.webhook.ZoomWebhookEvent;
+import com.avispl.symphony.dal.communicator.aggregator.webhook.ZoomWebhookSignature;
 import com.avispl.symphony.dal.util.StringUtils;
 
 /**
@@ -77,7 +97,8 @@ import com.avispl.symphony.dal.util.StringUtils;
  * @author Maksym.Rossiytsev
  * @since 1.0.0
  */
-public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements Aggregator, Monitorable, Controller {
+public class ZoomRoomsAggregatorCommunicator extends RestCommunicator
+        implements Aggregator, Monitorable, Controller, WebhookEnabled, WebhookReceiver, HostPolled {
 
     /**
      * Paginated response interface, needed to delegate paginated meetings to a caller
@@ -88,9 +109,33 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
         void process(JsonNode response);
     }
 
+    /** How a room's property group was collected in this cycle, see {@link #collectRoomGroup}. */
+    private enum Group {
+        /** Zoom answered with the group's values. */
+        FETCHED,
+        /** Nothing to ask (switched off, nothing in Zoom, over a limit): the room keeps no value of the group from an earlier cycle. */
+        SKIPPED,
+        /** In cooldown, or the request failed: the room keeps the group's values from an earlier cycle. */
+        STALE
+    }
+
     /** One property group's collection for a room, see {@link #collectRoomGroup}. */
     private interface RoomGroupCollector {
-        void collect() throws Exception;
+        Group collect() throws Exception;
+    }
+
+    /** What one {@link #collect} did: whether it ended before the deadline, the rooms Zoom listed, the rooms it polled in full. */
+    private static final class CycleOutcome {
+        boolean complete;
+        /** Every room id Zoom listed in this cycle, subscribed or not; {@code null} if the rooms list was not requested or failed. */
+        Set<String> listed;
+        /** Rooms whose every value came from Zoom in this cycle: the rooms list, the metrics and each of the room's groups. */
+        final Set<String> polled = ConcurrentHashMap.newKeySet();
+    }
+
+    /** One room's metrics from a page of the rooms metrics, see {@link #fetchMetricsPages}. */
+    private interface MetricsConsumer {
+        void accept(String roomId, Map<String, String> metrics, long observedAt);
     }
     /**
      * Process that is running constantly and triggers collecting data from Zoom API endpoints, based on the given timeouts and thresholds.
@@ -116,127 +161,43 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
         @Override
         public void run() {
             logDebugMessage("Entering device data loader active stage.");
-            mainloop:
             while (inProgress) {
                 try {
-                    try {
-                        TimeUnit.MILLISECONDS.sleep(500);
-                    } catch (InterruptedException e) {
-                        logger.error("Startup idle period is interrupted.", e);
-                    }
-
+                    TimeUnit.MILLISECONDS.sleep(500);
                     if (!inProgress) {
-                        logDebugMessage("Main data collection thread is not in progress, breaking.");
-                        break mainloop;
+                        break;
                     }
-
                     updateAggregatorStatus();
                     // next line will determine whether Zoom monitoring was paused
                     if (devicePaused) {
                         logDebugMessage("The device communicator is paused, data collector is not active.");
-                        continue mainloop;
+                        continue;
                     }
-                    long startCycle = System.currentTimeMillis();
-                    try {
-                        logDebugMessage("Fetching devices list.");
-                        // Errors are not cleared per cycle: each one stays until the operation that raised it succeeds,
-                        // since most operations run in cooldown and a per-cycle clear would hide an unresolved error
-                        fetchDevicesList();
-                    } catch (Exception e) {
-                        ResourceNotReachableException unreachable = findUnreachable(e);
-                        if (unreachable != null) {
-                            // Thrown to the callers of get/retrieveMultipleStatistics until the rooms list is retrieved again
-                            unreachableErrors.put(PropertyNameConstants.ROOMS_LIST_RETRIEVAL_ERROR_KEY, unreachable);
-                        } else {
-                            knownErrors.put(PropertyNameConstants.ROOMS_LIST_RETRIEVAL_ERROR_KEY, limitErrorMessageByLength(e.getMessage(), maxErrorLength));
-                        }
-                        logger.error("Error occurred during device list retrieval.", e);
+                    while (inProgress && nextDevicesCollectionIterationTimestamp > System.currentTimeMillis()) {
+                        TimeUnit.MILLISECONDS.sleep(1000);
                     }
-
-                    if (!inProgress) {
-                        logDebugMessage("The data collection thread is not in progress. Breaking the loop.");
-                        break mainloop;
+                    ExecutorService pool = executorService;
+                    if (!inProgress || pool == null) {
+                        break;
                     }
-
-                    int aggregatedDevicesCount = aggregatedDevices.size();
-                    if (aggregatedDevicesCount == 0) {
+                    // CommProxy mode has no deadline: the cycle collects every room, however long it takes
+                    PollContext context = new PollContext(pool, Instant.now().plus(Duration.ofDays(1)), PollContext.Reason.SCHEDULE);
+                    singleFlight(() -> PollResult.builder().complete(collect(context).complete).build());
+                    if (aggregatedDevices.isEmpty()) {
                         logDebugMessage("No devices collected in the main data collection thread so far. Continuing.");
-                        continue mainloop;
+                        continue;
                     }
-
-                    while (nextDevicesCollectionIterationTimestamp > System.currentTimeMillis()) {
-                        try {
-                            TimeUnit.MILLISECONDS.sleep(1000);
-                        } catch (InterruptedException e) {
-                            logger.error("Idle period before new monitoring cycle is interrupted.", e);
-                        }
-                    }
-
-                    try {
-                        // The following request collect all the information, so in order to save number of requests, which is
-                        // daily limited for certain APIs, we need to request them once per monitoring cycle.
-
-                        retrieveZoomRoomMetrics();
-                    } catch (Exception e) {
-                        ResourceNotReachableException unreachable = findUnreachable(e);
-                        if (unreachable != null) {
-                            // Thrown to the callers of get/retrieveMultipleStatistics until the metrics are retrieved again
-                            unreachableErrors.put(PropertyNameConstants.ROOMS_METRICS_RETRIEVAL_ERROR_KEY, unreachable);
-                        } else {
-                            knownErrors.put(PropertyNameConstants.ROOMS_METRICS_RETRIEVAL_ERROR_KEY, limitErrorMessageByLength(e.getMessage(), maxErrorLength));
-                        }
-                        logger.error("Error occurred during ZoomRooms metrics retrieval.", e);
-                    }
-
-                    for (AggregatedDevice aggregatedDevice : aggregatedDevices.values()) {
-                        if (!inProgress) {
-                            logDebugMessage("The data collection thread is not in progress. Breaking the data update loop.");
-                            break;
-                        }
-                        if (executorService == null) {
-                            logDebugMessage("Executor service reference is null. Breaking the execution.");
-                            break;
-                        }
-                        devicesExecutionPool.add(executorService.submit(() -> {
-                            String deviceId = aggregatedDevice.getDeviceId();
-                            try {
-                                String internalId = aggregatedDevices.entrySet().stream().filter(deviceEntry -> deviceEntry.getKey().endsWith(deviceId)).findFirst().map(Map.Entry::getKey).get();
-                                // We need to only work with rooms here
-                                if (!internalId.startsWith(ROOM_DEVICE_ID_PREFIX)) {
-                                    populateDeviceDetails(deviceId);
-                                }
-                                knownErrors.remove(deviceId);
-                            } catch (Exception e) {
-                                knownErrors.put(deviceId, limitErrorMessageByLength(e.getMessage(), maxErrorLength));
-                                logger.error(String.format("Exception during Zoom Room '%s' data processing.", aggregatedDevice.getDeviceName()), e);
-                            }
-                        }));
-                    }
-                    do {
-                        try {
-                            TimeUnit.MILLISECONDS.sleep(500);
-                        } catch (InterruptedException e) {
-                            logger.error("Interrupted exception during main loop execution", e);
-                            if (!inProgress) {
-                                logDebugMessage("Breaking after the main loop execution");
-                                break;
-                            }
-                        }
-                        devicesExecutionPool.removeIf(Future::isDone);
-                    } while (!devicesExecutionPool.isEmpty());
-
                     // We don't want to fetch devices statuses too often, so by default it's currentTime + 60s
                     // otherwise - the variable is reset by the retrieveMultipleStatistics() call, which
                     // launches devices detailed statistics collection
-                    try {
-                        nextDevicesCollectionIterationTimestamp = System.currentTimeMillis() + (getMonitoringRate() * 60000L);
-                    } catch (NoSuchMethodError nsme) {
-                        nextDevicesCollectionIterationTimestamp = System.currentTimeMillis() + 60000L;
-                        logger.warn("Unsupported feature: getMonitoringRate isn't available on current Cloud Connector version.", nsme);
-                    }
-                    lastMonitoringCycleDuration = Math.max((System.currentTimeMillis() - startCycle) / 1000, 1L);
+                    nextDevicesCollectionIterationTimestamp = System.currentTimeMillis() + monitoringRateMillis();
                     logDebugMessage("Finished collecting devices statistics cycle at " + new Date() + ", total duration: " + lastMonitoringCycleDuration);
-                } catch(Throwable e) {
+                } catch (InterruptedException e) {
+                    // destroy() shuts the executor down: stop here instead of sleeping out the monitoring interval
+                    Thread.currentThread().interrupt();
+                    logDebugMessage("Device data loader is interrupted, stopping.");
+                    break;
+                } catch (Throwable e) {
                     logger.error("Unexpected error occurred during main device collection cycle", e);
                 } finally {
                     lastActivityTimestamp = System.currentTimeMillis();
@@ -350,6 +311,9 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
      * */
     private static final String ROOM_DEVICE_ID_PREFIX = "room_device:";
 
+    /** Room device property holding the id of its room */
+    private static final String ZOOM_ROOM_ID_PROPERTY = "ZoomRoomId";
+
     /**
      * URL template for OAuth authentication
      * @since 1.1.0
@@ -403,11 +367,70 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
      */
     private ConcurrentHashMap<String, AggregatedDevice> aggregatedDevices = new ConcurrentHashMap<>();
 
+    // ---- webhooks (CTC phase 2; hosted by symphony-dal-cloud only)
+    /**
+     * In-call status reported by meeting webhook events, by room id. Wins over the room status from the metrics until a
+     * metrics retrieval at least {@link #WEBHOOK_OVERRIDE_SETTLE_MS} after the event shows the API has caught up.
+     */
+    private final ConcurrentHashMap<String, InCallOverride> webhookInCallOverrides = new ConcurrentHashMap<>();
+
+    /** Secret token of the Zoom app's event subscription: signs every request and answers the endpoint.url_validation handshake. */
+    private String webhookSecretToken;
+
+    /** Meeting a room joined as a participant (someone else hosts it), by room id: its meeting.ended ends the room's call too. */
+    private final ConcurrentHashMap<String, String> joinedMeetings = new ConcurrentHashMap<>();
+
+    /** Highest webhook sequence already folded in: redeliveries (at-least-once) are skipped. */
+    private volatile long lastDigestedSequence;
+
+    /** Time Zoom's metrics API is given to reflect a pushed meeting start / end before its data replaces the webhook's. */
+    static final long WEBHOOK_OVERRIDE_SETTLE_MS = 60_000L;
+
+    private static final class InCallOverride {
+        final boolean inCall;
+        final long at;
+
+        InCallOverride(boolean inCall, long at) {
+            this.inCall = inCall;
+            this.at = at;
+        }
+    }
+
     /**
      * Cached metrics data, retrieved from the resource-heavy API. Since daily request rate is limited - it must be cached
      * and retrieved from the cache. Data is retrieved every {@link #metricsRetrievalTimeout}
      */
     private ConcurrentHashMap<String, Map<String, String>> zoomRoomsMetricsData = new ConcurrentHashMap<>();
+
+    /** When each room's {@link #zoomRoomsMetricsData} page came from Zoom, epoch millis by room id. */
+    private final ConcurrentHashMap<String, Long> metricsObservedAt = new ConcurrentHashMap<>();
+
+    /**
+     * When the cached rooms' values came from Zoom, by room id: property name (or {@link #ONLINE_KEY}, {@link #IN_CALL_KEY}) to the epoch millis
+     * of the response that carried it, or of the webhook event that did. A room's timestamp is the newest of them.
+     * @since 1.2.10
+     */
+    private final ConcurrentHashMap<String, Map<String, Long>> observedAt = new ConcurrentHashMap<>();
+
+    /** {@link #observedAt} key of the room's deviceOnline */
+    static final String ONLINE_KEY = "online";
+
+    /** {@link #observedAt} key of the room's EndpointStatistics inCall */
+    static final String IN_CALL_KEY = "inCall";
+
+    /**
+     * When each room's details collection last ran to its end, epoch millis by room id: the rooms with the oldest details are collected first, so
+     * the rooms a deadline left out of one cycle start the next one.
+     * @since 1.2.10
+     */
+    private final ConcurrentHashMap<String, Long> detailsCollectedAt = new ConcurrentHashMap<>();
+
+    /**
+     * Room ids Symphony monitors through this connection, as the last scheduled or manual {@link #poll} set it; only these rooms are kept and
+     * asked about. {@code null}: every room (CommProxy).
+     * @since 1.2.10
+     */
+    private volatile Set<String> subscription;
 
     /**
      * Interceptor for RestTemplate that injects
@@ -752,26 +775,39 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
     private volatile boolean devicePaused = true;
 
     /**
-     * Executor that runs all the async operations, that {@link #deviceDataLoader} is posting and
-     * {@link #devicesExecutionPool} is keeping track of
+     * CommProxy mode only: runs {@link #deviceDataLoader} and the room details it collects. Created by the first
+     * {@link #retrieveMultipleStatistics()}, never when a host drives the cycles through {@link #poll(PollContext)}.
      */
     private ExecutorService executorService;
 
     /**
-     * Runner service responsible for collecting data and posting processes to {@link #devicesExecutionPool}
+     * CommProxy mode only: the loop that runs a cycle every monitoring interval
      */
     private ZoomRoomsDeviceDataLoader deviceDataLoader;
+
+    /**
+     * The cycle in progress, shared with every caller that asks for a cycle meanwhile; {@code null} between cycles
+     * @since 1.2.10
+     */
+    private final AtomicReference<CompletableFuture<PollResult>> cycleInFlight = new AtomicReference<>();
+
+    /**
+     * Thread running the cycle in progress, interrupted by {@link #internalDestroy()}
+     * @since 1.2.10
+     */
+    private volatile Thread cycleThread;
+
+    /**
+     * Longest wait of {@link #internalDestroy()} for the cycle it interrupted
+     * @since 1.2.10
+     */
+    private static final long DESTROY_WAIT_SECONDS = 5;
 
     /**
      * Format date for utility purposes
      * @since 1.0.1
      */
     SimpleDateFormat dateFormat = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'");
-
-    /**
-     * Pool for keeping all the async operations in, to track any operations in progress and cancel them if needed
-     */
-    private List<Future> devicesExecutionPool = new ArrayList<>();
 
     /**
      * Retrieves {@link #idleTimeout}
@@ -1236,9 +1272,6 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
         aggregatedDeviceProcessor = new AggregatedDeviceProcessor(mapping);
         adapterProperties = new Properties();
         adapterProperties.load(getClass().getResourceAsStream("/version.properties"));
-
-        executorService = Executors.newFixedThreadPool(executorServiceThreadCount);
-        executorService.submit(deviceDataLoader = new ZoomRoomsDeviceDataLoader());
     }
 
     /**
@@ -1367,15 +1400,7 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
     @Override
     public List<Statistics> getMultipleStatistics() throws Exception {
         updateValidRetrieveStatisticsTimestamp();
-        if (authorization == null || authorization.updateRequired()) {
-            logDebugMessage("Unable to find oAuthAccessToken, regenerating.");
-            authorizationLock.lock();
-            try {
-                authenticate();
-            } finally {
-                authorizationLock.unlock();
-            }
-        }
+        ensureAuthorized();
         throwIfUnreachable();
         Map<String, String> statistics = new HashMap<>();
         ExtendedStatistics extendedStatistics = new ExtendedStatistics();
@@ -1491,11 +1516,19 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
             } finally {
                 dataCollectorOperationsLock.unlock();
             }
-            devicesExecutionPool.forEach(future -> future.cancel(true));
-            devicesExecutionPool.clear();
+            Thread running = cycleThread;
+            if (running != null) {
+                running.interrupt();
+            }
+            awaitCycleEnd(running);
 
             aggregatedDevices.clear();
             zoomRoomsMetricsData.clear();
+            metricsObservedAt.clear();
+            observedAt.clear();
+            detailsCollectedAt.clear();
+            webhookInCallOverrides.clear();
+            joinedMeetings.clear();
             validUserDetailsDataRetrievalPeriodTimestamps.clear();
             validRoomDevicesDataRetrievalPeriodTimestamps.clear();
             validRoomSettingsDataRetrievalPeriodTimestamps.clear();
@@ -1515,12 +1548,10 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
         headers.add("Content-Type", "application/json");
         if (uri.contains(ZOOM_ROOM_OAUTH_URL)) {
             String oauthPair = getLogin() + ":" + getPassword(); // ClientId:ClientSecret in OAuth flow
-            logDebugMessage("Attempt to generate OAuth token with credentials: " + oauthPair);
+            logDebugMessage("Requesting an OAuth access token.");
             headers.add("Authorization", "Basic " + Base64.getEncoder().encodeToString(oauthPair.getBytes(StandardCharsets.UTF_8)));
         } else {
-            if (authorization == null) {
-                authenticate();
-            }
+            ensureAuthorized();
             headers.add("Authorization", "Bearer " + authorization.getAccessToken());
         }
         return super.putExtraRequestHeaders(httpMethod, uri, headers);
@@ -1532,40 +1563,20 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
     @Override
     public List<AggregatedDevice> retrieveMultipleStatistics() throws Exception {
         logger.debug("ZoomRooms: Retrieve multiple statistics call");
-        logDebugMessage(String.format("Adapter initialized: %s, executorService exists: %s, DataLoader running: %s, devicesExecutionPool: %s, dataLoader idle: %s", isInitialized(), executorService != null, deviceDataLoader.isInProgress(), devicesExecutionPool.size(), deviceDataLoader.isIdle()));
-        if (authorization == null || authorization.updateRequired()) {
-            logDebugMessage("Unable to find oAuthAccessToken, regenerating.");
-            authorizationLock.lock();
-            try {
-                authenticate();
-            } finally {
-                authorizationLock.unlock();
-            }
-        }
+        ensureAuthorized();
         updateValidRetrieveStatisticsTimestamp();
-//        logDebugMessage(String.format("Adapter initialized: %s, executorService exists: %s, DataLoader running: %s, devicesExecutionPool: %s, dataLoader idle: %s", isInitialized(), executorService != null, deviceDataLoader.isInProgress(), devicesExecutionPool.size(), deviceDataLoader.isIdle()));
         dataCollectorOperationsLock.lock();
         try {
             if (executorService == null) {
-                logger.warn("No executor service found, creating executor service.");
-                // Due to the bug that after changing properties on fly - the adapter is destroyed but adapter is not initialized properly,
-                // so executor service is not running. We need to make sure executorService exists
-                executorService = Executors.newFixedThreadPool(executorServiceThreadCount);
+                // CommProxy mode: the loader starts with the first request for statistics, and again after an on-the-fly
+                // properties change destroyed the adapter without initializing it properly
+                logDebugMessage("Starting the device data loader.");
+                // one thread runs the loader itself, the others collect room details
+                executorService = Executors.newFixedThreadPool(executorServiceThreadCount + 1);
                 executorService.submit(deviceDataLoader = new ZoomRoomsDeviceDataLoader());
                 serviceRunning = true;
             } else if (deviceDataLoader.isIdle()) {
                 logger.warn("DeviceDataLoader is in idle state.");
-                //TODO: uncomment this for 1.2.7
-//                logger.warn("DeviceDataLoader is in idle state, restarting.");
-//                if (!executorService.isShutdown()) {
-//                    executorService.shutdownNow();
-//                }
-//                if (deviceDataLoader != null) {
-//                    deviceDataLoader.stop();
-//                }
-//                executorService = Executors.newFixedThreadPool(executorServiceThreadCount);
-//                executorService.submit(deviceDataLoader = new ZoomRoomsDeviceDataLoader());
-//                serviceRunning = true;
             }
         } finally {
             dataCollectorOperationsLock.unlock();
@@ -1576,39 +1587,782 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
         long currentTimestamp = System.currentTimeMillis();
         nextDevicesCollectionIterationTimestamp = currentTimestamp;
         logDebugMessage("Zoom Rooms Collected Devices: " + aggregatedDevices.values());
+        refreshRoomsInCall();
+        throwCollectionErrors();
+        return new ArrayList<>(aggregatedDevices.values());
+    }
 
+    /**
+     * {@inheritDoc}
+     * <p>
+     * A {@link PollContext.Reason#SCHEDULE SCHEDULE} or {@link PollContext.Reason#MANUAL MANUAL} cycle sets the subscription to
+     * {@link PollContext#getDevices()}: the rooms list and the metrics are still requested account-wide, but only the subscribed rooms are
+     * kept and asked about one by one. An {@link PollContext.Reason#EVENT EVENT} cycle keeps the subscription, refreshes both lists and asks
+     * about the context's rooms only. Only the rooms polled in full are reported, with their room devices: the rooms list and the metrics came
+     * in this cycle, and so did each of the room's groups. A room the deadline cut, a group in cooldown or a failed request leaves the room
+     * out, never filled in from the cache. A failed rooms list, metrics or room group is reported in the result's errors, the rest is still
+     * collected; a login failure or an unreachable Zoom API is thrown after the cycle.
+     */
+    @Override
+    public PollResult poll(PollContext context) throws Exception {
+        return singleFlight(() -> {
+            if (context.getReason() != PollContext.Reason.EVENT) {
+                subscribe(context.getDevices());
+            }
+            CycleOutcome outcome = collect(context);
+            return result(outcome, getMultipleStatistics());
+        });
+    }
+
+    /** Sets {@link #subscription}; a changed one ends the rooms list cooldown, so this cycle's list adds and drops rooms by it. */
+    private void subscribe(Set<String> devices) {
+        if (!Objects.equals(subscription, devices)) {
+            subscription = devices;
+            validDeviceMetaDataRetrievalPeriodTimestamp = 0;
+        }
+    }
+
+    /** The rooms the cycle polled in full, with inCall and timestamps refreshed; throws a recorded login failure or unreachable API. */
+    private PollResult result(CycleOutcome outcome, List<Statistics> aggregatorStatistics) throws Exception {
+        long now = System.currentTimeMillis();
+        refreshRoomsInCall();
+        List<AggregatedDevice> devices = snapshot(outcome.polled);
+        Set<String> listed = null;
+        if (outcome.listed != null) {
+            listed = new HashSet<>(outcome.listed);
+            for (Map.Entry<String, AggregatedDevice> entry : aggregatedDevices.entrySet()) {
+                if (entry.getKey().startsWith(ROOM_DEVICE_ID_PREFIX)) {
+                    listed.add(entry.getValue().getDeviceId());
+                }
+            }
+        }
+        Map<String, Map<String, Long>> times = new HashMap<>();
+        for (AggregatedDevice device : devices) {
+            Map<String, Long> deviceTimes = observedAt.get(device.getDeviceId());
+            if (deviceTimes != null) {
+                times.put(device.getDeviceId(), new HashMap<>(deviceTimes));
+            }
+        }
+        throwCollectionErrors();
+        return PollResult.builder()
+                .aggregatorStatistics(aggregatorStatistics)
+                .devices(devices)
+                .complete(outcome.complete)
+                .listed(listed)
+                .errors(knownErrors)
+                .nextNotBefore(metricsBlockedUntil > now ? Instant.ofEpochMilli(metricsBlockedUntil) : null)
+                .observedAt(times)
+                .build();
+    }
+
+    /**
+     * {@inheritDoc}
+     * <p>
+     * Two account-wide lists: the rooms list (location and type filters apply) for identity and online, the rooms metrics for inCall. With
+     * {@link #includeRoomDevices}, also the devices of the rooms in {@link PollContext#getDevices()} (the rooms Symphony monitors), one request
+     * per room on the context's executor until its deadline: devices of other rooms are never polled, so they are not offered either. Leaves the
+     * poll's cache, subscription and cooldowns alone, so it may run next to a poll or on a throwaway adapter. Metrics that are turned off or rate
+     * limited leave inCall out; metrics that fail also add an error to the result.
+     */
+    @Override
+    public PollResult handshake(PollContext context) throws Exception {
+        List<AggregatedDevice> rooms = listRooms();
+        long listedAt = System.currentTimeMillis();
+        Map<String, String> statuses = new HashMap<>();
+        Map<String, Long> statusTimes = new HashMap<>();
+        Map<String, String> errors = new HashMap<>();
+        if (includeRoomsMetrics && metricsBlockedUntil <= listedAt) {
+            try {
+                fetchMetricsPages((roomId, metrics, at) -> {
+                    statuses.put(roomId, metrics.get(PropertyNameConstants.METRICS_ROOM_STATUS));
+                    statusTimes.put(roomId, at);
+                });
+            } catch (Exception e) {
+                rethrowIfInterrupted(e);
+                ResourceNotReachableException unreachable = findUnreachable(e);
+                if (unreachable != null) {
+                    throw unreachable;
+                }
+                logger.error("Unable to retrieve the rooms metrics for the handshake.", e);
+                errors.put(PropertyNameConstants.ROOMS_METRICS_RETRIEVAL_ERROR_KEY, limitErrorMessageByLength(e.getMessage(), maxErrorLength));
+            }
+        }
+        Map<String, Map<String, Long>> times = new HashMap<>();
+        for (AggregatedDevice room : rooms) {
+            Map<String, Long> roomTimes = new HashMap<>();
+            roomTimes.put(ONLINE_KEY, listedAt);
+            String status = statuses.get(room.getDeviceId());
+            if (status != null) {
+                EndpointStatistics endpointStatistics = new EndpointStatistics();
+                endpointStatistics.setInCall(DeviceStatus.isInCall(status));
+                room.setMonitoredStatistics(new ArrayList<>(Collections.singletonList(endpointStatistics)));
+                roomTimes.put(IN_CALL_KEY, statusTimes.get(room.getDeviceId()));
+            }
+            room.setTimestamp(Collections.max(roomTimes.values()));
+            times.put(room.getDeviceId(), roomTimes);
+        }
+        List<AggregatedDevice> devices = new ArrayList<>(rooms);
+        if (includeRoomDevices) {
+            devices.addAll(listRoomDevices(context, rooms, times, errors));
+        }
+        return PollResult.builder().devices(devices).errors(errors).observedAt(times).build();
+    }
+
+    /**
+     * The devices of the handshake's rooms that are in {@link PollContext#getDevices()} (every room when {@code null}): one request per room,
+     * in parallel on the context's executor. A room not listed by the deadline, or whose request fails, adds an error keyed by its id.
+     *
+     * @param times filled with the listed devices' times: every property and online at their room's response
+     */
+    private List<AggregatedDevice> listRoomDevices(PollContext context, List<AggregatedDevice> rooms, Map<String, Map<String, Long>> times,
+            Map<String, String> errors) throws InterruptedException {
+        Set<String> wanted = context.getDevices();
+        Map<AggregatedDevice, FutureTask<Pair<JsonNode, Long>>> requests = new LinkedHashMap<>();
+        for (AggregatedDevice room : rooms) {
+            if (wanted != null && !wanted.contains(room.getDeviceId())) {
+                continue;
+            }
+            if (context.isExpired()) {
+                errors.put(room.getDeviceId(), "Room devices not listed: the deadline passed");
+                continue;
+            }
+            FutureTask<Pair<JsonNode, Long>> request = new FutureTask<>(() -> {
+                JsonNode listed = retrieveRoomDevices(room.getDeviceId());
+                return Pair.of(listed, System.currentTimeMillis());
+            });
+            requests.put(room, request);
+            try {
+                context.getExecutor().execute(request);
+            } catch (RejectedExecutionException e) {
+                request.cancel(false);
+            }
+        }
+        List<AggregatedDevice> devices = new ArrayList<>();
+        try {
+            for (Map.Entry<AggregatedDevice, FutureTask<Pair<JsonNode, Long>>> entry : requests.entrySet()) {
+                String roomId = entry.getKey().getDeviceId();
+                Pair<JsonNode, Long> response;
+                try {
+                    long left = Math.max(Duration.between(Instant.now(), context.getDeadline()).toMillis(), 0L);
+                    response = entry.getValue().get(left, TimeUnit.MILLISECONDS);
+                } catch (TimeoutException | ExecutionException | java.util.concurrent.CancellationException e) {
+                    entry.getValue().cancel(true);
+                    Throwable cause = e instanceof ExecutionException ? e.getCause() : e;
+                    errors.put(roomId, "Room devices not listed: " + limitErrorMessageByLength(String.valueOf(cause), maxErrorLength));
+                    continue;
+                }
+                if (response.getLeft() == null) {
+                    continue;
+                }
+                long receivedAt = response.getRight();
+                for (JsonNode node : response.getLeft()) {
+                    AggregatedDevice device = roomDevice(roomId, node, entry.getKey());
+                    if (device == null) {
+                        continue;
+                    }
+                    device.setTimestamp(receivedAt);
+                    Map<String, Long> deviceTimes = new HashMap<>();
+                    device.getProperties().keySet().forEach(key -> deviceTimes.put(key, receivedAt));
+                    deviceTimes.put(ONLINE_KEY, receivedAt);
+                    times.put(device.getDeviceId(), deviceTimes);
+                    devices.add(device);
+                }
+            }
+        } catch (InterruptedException e) {
+            requests.values().forEach(request -> request.cancel(true));
+            Thread.currentThread().interrupt();
+            throw e;
+        }
+        return devices;
+    }
+
+    /**
+     * Waits, at most {@link #DESTROY_WAIT_SECONDS}, for the cycle that {@link #internalDestroy()} interrupted, so the
+     * caches are not cleared under it. Nothing to wait for when the destroying thread runs the cycle itself.
+     */
+    private void awaitCycleEnd(Thread running) {
+        CompletableFuture<PollResult> inFlight = cycleInFlight.get();
+        if (inFlight == null || running == Thread.currentThread()) {
+            return;
+        }
+        try {
+            inFlight.get(DESTROY_WAIT_SECONDS, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (TimeoutException e) {
+            logger.warn("The interrupted Zoom Rooms cycle did not end within " + DESTROY_WAIT_SECONDS + " s, destroying anyway.");
+        } catch (ExecutionException | java.util.concurrent.CancellationException e) {
+            logDebugMessage("The interrupted Zoom Rooms cycle ended with " + e.getCause());
+        }
+    }
+
+    /**
+     * Runs {@code cycle} unless a cycle is already running; then waits for that one and returns its result instead.
+     * A cycle interrupted on another thread is not shared: the waiter runs its own.
+     */
+    private PollResult singleFlight(Callable<PollResult> cycle) throws Exception {
+        CompletableFuture<PollResult> own = new CompletableFuture<>();
+        while (!cycleInFlight.compareAndSet(null, own)) {
+            CompletableFuture<PollResult> running = cycleInFlight.get();
+            if (running == null) {
+                continue;
+            }
+            try {
+                return running.get();
+            } catch (ExecutionException e) {
+                Throwable cause = e.getCause();
+                if (cause instanceof InterruptedException) {
+                    continue;
+                }
+                if (cause instanceof Exception) {
+                    throw (Exception) cause;
+                }
+                throw new IllegalStateException(cause);
+            }
+        }
+        cycleThread = Thread.currentThread();
+        try {
+            PollResult result = cycle.call();
+            own.complete(result);
+            return result;
+        } catch (Exception | Error e) {
+            own.completeExceptionally(e);
+            throw e;
+        } finally {
+            cycleThread = null;
+            cycleInFlight.set(null);
+        }
+    }
+
+    /**
+     * One collection: the rooms list, the rooms metrics, then every room's details on the context's executor (on an
+     * {@link PollContext.Reason#EVENT EVENT} cycle, the details of the context's rooms only). Each step keeps its own cooldown; a failed step
+     * is recorded in {@link #knownErrors} or {@link #unreachableErrors} and the next one still runs.
+     *
+     * @throws InterruptedException if the calling thread is interrupted; the interrupt flag is kept
+     */
+    private CycleOutcome collect(PollContext context) throws InterruptedException {
+        long startCycle = System.currentTimeMillis();
+        CycleOutcome outcome = new CycleOutcome();
+        try {
+            logDebugMessage("Fetching devices list.");
+            // Errors are not cleared per cycle: each one stays until the operation that raised it succeeds,
+            // since most operations run in cooldown and a per-cycle clear would hide an unresolved error
+            outcome.listed = fetchDevicesList();
+        } catch (Exception e) {
+            rethrowIfInterrupted(e);
+            ResourceNotReachableException unreachable = findUnreachable(e);
+            if (unreachable != null) {
+                // Thrown to the callers of get/retrieveMultipleStatistics until the rooms list is retrieved again
+                unreachableErrors.put(PropertyNameConstants.ROOMS_LIST_RETRIEVAL_ERROR_KEY, unreachable);
+            } else {
+                knownErrors.put(PropertyNameConstants.ROOMS_LIST_RETRIEVAL_ERROR_KEY, limitErrorMessageByLength(e.getMessage(), maxErrorLength));
+            }
+            logger.error("Error occurred during device list retrieval.", e);
+        }
+        if (aggregatedDevices.isEmpty()) {
+            outcome.complete = true;
+            return outcome;
+        }
+        if (context.isExpired()) {
+            return outcome;
+        }
+        boolean metricsFetched = false;
+        try {
+            // The following request collect all the information, so in order to save number of requests, which is
+            // daily limited for certain APIs, we need to request them once per monitoring cycle.
+            metricsFetched = retrieveZoomRoomMetrics();
+        } catch (Exception e) {
+            rethrowIfInterrupted(e);
+            ResourceNotReachableException unreachable = findUnreachable(e);
+            if (unreachable != null) {
+                // Thrown to the callers of get/retrieveMultipleStatistics until the metrics are retrieved again
+                unreachableErrors.put(PropertyNameConstants.ROOMS_METRICS_RETRIEVAL_ERROR_KEY, unreachable);
+            } else {
+                knownErrors.put(PropertyNameConstants.ROOMS_METRICS_RETRIEVAL_ERROR_KEY, limitErrorMessageByLength(e.getMessage(), maxErrorLength));
+            }
+            logger.error("Error occurred during ZoomRooms metrics retrieval.", e);
+        }
+        Set<String> detailed = context.getReason() == PollContext.Reason.EVENT ? context.getDevices() : null;
+        Set<String> detailedInFull = ConcurrentHashMap.newKeySet();
+        outcome.complete = !context.isExpired() && collectRoomDetails(context, detailed, detailedInFull);
+        if (outcome.listed != null && metricsFetched) {
+            outcome.polled.addAll(detailedInFull);
+        }
+        lastMonitoringCycleDuration = Math.max((System.currentTimeMillis() - startCycle) / 1000, 1L);
+        return outcome;
+    }
+
+    /**
+     * Collects every room's details in parallel on the context's executor. Rooms not started by the deadline are not
+     * submitted, and rooms not done by then are cancelled; they keep their last values. The executor may block on
+     * submit (a host bounding the threads per connection), so the deadline is checked before every room. The rooms whose details are the
+     * oldest ({@link #detailsCollectedAt}) go first, so a deadline never leaves out the same rooms cycle after cycle.
+     *
+     * @param detailed ids of the rooms to collect, {@code null} for every cached room
+     * @param inFull filled with the rooms whose every group came from Zoom in this collection
+     * @return {@code false} if the deadline passed or the executor refused a room
+     */
+    private boolean collectRoomDetails(PollContext context, Set<String> detailed, Set<String> inFull) throws InterruptedException {
+        List<AggregatedDevice> cachedRooms = new ArrayList<>();
+        for (Map.Entry<String, AggregatedDevice> entry : aggregatedDevices.entrySet()) {
+            if (entry.getKey().startsWith(ROOM_DEVICE_ID_PREFIX)) {
+                // room devices are collected with their room
+                knownErrors.remove(entry.getValue().getDeviceId());
+            } else if (detailed == null || detailed.contains(entry.getValue().getDeviceId())) {
+                cachedRooms.add(entry.getValue());
+            }
+        }
+        cachedRooms.sort(Comparator.comparingLong(cachedRoom -> detailsCollectedAt.getOrDefault(cachedRoom.getDeviceId(), 0L)));
+        List<FutureTask<Void>> rooms = new ArrayList<>();
+        try {
+            for (AggregatedDevice cachedRoom : cachedRooms) {
+                String deviceId = cachedRoom.getDeviceId();
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new InterruptedException("Zoom Rooms cycle interrupted");
+                }
+                if (context.isExpired()) {
+                    throw new TimeoutException("deadline passed before every room was started");
+                }
+                String deviceName = cachedRoom.getDeviceName();
+                FutureTask<Void> room = new FutureTask<>(() -> {
+                    try {
+                        boolean fetched = populateDeviceDetails(deviceId);
+                        knownErrors.remove(deviceId);
+                        if (fetched && !Thread.currentThread().isInterrupted()) {
+                            inFull.add(deviceId);
+                        }
+                    } catch (Exception e) {
+                        knownErrors.put(deviceId, limitErrorMessageByLength(e.getMessage(), maxErrorLength));
+                        logger.error(String.format("Exception during Zoom Room '%s' data processing.", deviceName), e);
+                    }
+                    if (!Thread.currentThread().isInterrupted()) {
+                        // a room cancelled by the deadline keeps its old time, so it goes first next cycle
+                        detailsCollectedAt.put(deviceId, System.currentTimeMillis());
+                    }
+                    return null;
+                });
+                rooms.add(room);
+                context.getExecutor().execute(room);
+            }
+            for (FutureTask<Void> room : rooms) {
+                room.get(Math.max(Duration.between(Instant.now(), context.getDeadline()).toMillis(), 0L), TimeUnit.MILLISECONDS);
+            }
+            return true;
+        } catch (TimeoutException | RejectedExecutionException e) {
+            logger.warn("Zoom Rooms details collection is cut short: " + e);
+            rooms.forEach(room -> room.cancel(true));
+            return false;
+        } catch (InterruptedException e) {
+            rooms.forEach(room -> room.cancel(true));
+            Thread.currentThread().interrupt();
+            throw e;
+        } catch (ExecutionException e) {
+            // the task catches every Exception: only an Error gets here
+            rooms.forEach(room -> room.cancel(true));
+            throw new IllegalStateException(e.getCause());
+        }
+    }
+
+    /** Throws {@code e} as an {@link InterruptedException}, flag kept, if it was caused by an interruption. */
+    private static void rethrowIfInterrupted(Exception e) throws InterruptedException {
+        for (Throwable cause = e; cause != null; cause = cause.getCause()) {
+            if (cause instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+                throw (InterruptedException) cause;
+            }
+        }
+        if (Thread.currentThread().isInterrupted()) {
+            throw new InterruptedException("Zoom Rooms cycle interrupted");
+        }
+    }
+
+    /**
+     * Sets every room's inCall from its metrics' room status (or the webhook value holding over it), marks offline
+     * rooms' uptime and stamps every room with its newest {@link #observedAt} time.
+     */
+    private void refreshRoomsInCall() {
         for (Map.Entry<String, AggregatedDevice> deviceEntry: aggregatedDevices.entrySet()) {
             String deviceKey = deviceEntry.getKey();
             if (deviceKey.startsWith(ROOM_DEVICE_ID_PREFIX)) {
                 continue;
             }
             AggregatedDevice aggregatedDevice = deviceEntry.getValue();
-            aggregatedDevice.setTimestamp(currentTimestamp);
             logDebugMessage("Updating Zoom Room Devices InCall Status");
 
             Map<String, String> properties = aggregatedDevice.getProperties();
             boolean callStatus = properties.containsKey(PropertyNameConstants.METRICS_ROOM_STATUS) && DeviceStatus.isInCall(properties.get(PropertyNameConstants.METRICS_ROOM_STATUS));
             try {
                 logDebugMessage(String.format("Updating %s device call status to %s", aggregatedDevice.getDeviceId(), callStatus));
-                setRoomInCall(aggregatedDevice, callStatus);
+                applyRoomInCall(aggregatedDevice, callStatus);
                 Boolean deviceOnline = aggregatedDevice.getDeviceOnline();
                 if (!deviceOnline) {
-                    properties.put(PropertyNameConstants.METRICS_DATA_DEVICE_UPTIME, "ZR Offline");
-                    properties.put(PropertyNameConstants.METRICS_DATA_DEVICE_UPTIME_MIN, "ZR Offline");
+                    synchronized (aggregatedDevice) {
+                        properties.put(PropertyNameConstants.METRICS_DATA_DEVICE_UPTIME, "ZR Offline");
+                        properties.put(PropertyNameConstants.METRICS_DATA_DEVICE_UPTIME_MIN, "ZR Offline");
+                    }
                 }
             } catch (Exception e) {
                 logger.error("An error occurred during call status setting for room " + aggregatedDevice.getDeviceId() + ":" + callStatus, e);
             }
+            stampTimestamp(aggregatedDevice);
         }
+        // after the rooms: a room device's inCall is timed by its room's
+        for (Map.Entry<String, AggregatedDevice> deviceEntry : aggregatedDevices.entrySet()) {
+            if (deviceEntry.getKey().startsWith(ROOM_DEVICE_ID_PREFIX)) {
+                stampRoomDevice(deviceEntry.getValue());
+            }
+        }
+    }
+
+    /**
+     * Times a room device's inCall by its room's when it follows the room's call ({@link #includeRoomDevicesInCalls}), then sets its timestamp
+     * to the newest of its times.
+     */
+    private void stampRoomDevice(AggregatedDevice device) {
+        Map<String, Long> times = observedAt.get(device.getDeviceId());
+        if (times == null) {
+            return;
+        }
+        Map<String, Long> roomTimes = observedAt.get(roomIdOf(device));
+        Long roomInCallAt = roomTimes == null ? null : roomTimes.get(IN_CALL_KEY);
+        if (includeRoomDevicesInCalls && roomInCallAt != null) {
+            times.put(IN_CALL_KEY, roomInCallAt);
+        }
+        times.values().stream().max(Long::compare).ifPresent(device::setTimestamp);
+    }
+
+    /** Id of the room a room device belongs to, {@code null} if unknown. */
+    private static String roomIdOf(AggregatedDevice roomDevice) {
+        return roomDevice.getProperties() == null ? null : roomDevice.getProperties().get(ZOOM_ROOM_ID_PROPERTY);
+    }
+
+    /** Whether the device is in the {@link #subscription}. */
+    private boolean subscribed(String deviceId) {
+        Set<String> subscribed = subscription;
+        return subscribed == null || subscribed.contains(deviceId);
+    }
+
+    /**
+     * Times the room's inCall (by the webhook event while its value holds, else by the metrics page that gave the room status), then sets the
+     * room's timestamp to the newest of its times. A room with no times keeps its timestamp.
+     */
+    private void stampTimestamp(AggregatedDevice room) {
+        Map<String, Long> times = observedAt.computeIfAbsent(room.getDeviceId(), id -> new ConcurrentHashMap<>());
+        InCallOverride override = webhookInCallOverrides.get(room.getDeviceId());
+        Long inCallAt = override != null ? Long.valueOf(override.at) : times.get(PropertyNameConstants.METRICS_ROOM_STATUS);
+        if (inCallAt != null && room.getMonitoredStatistics() != null) {
+            times.put(IN_CALL_KEY, inCallAt);
+        }
+        times.values().stream().max(Long::compare).ifPresent(room::setTimestamp);
+    }
+
+    /**
+     * Throws a login failure or an unreachable Zoom API recorded by the collection, so the caller marks the adapter;
+     * the collection keeps running and clears them once Zoom answers again.
+     */
+    private void throwCollectionErrors() throws Exception {
         if (knownErrors.containsKey(PropertyNameConstants.LOGIN_ERROR_KEY)) {
             // Need to call it here to still have all the operations running and make sure errors are checked.
             // Otherwise, the runner will consider device paused
             authorization = null;
             throw new RuntimeException(knownErrors.get(PropertyNameConstants.LOGIN_ERROR_KEY));
         }
-        // Here for the same reason: the background collection keeps running, so it can clear the error once the API answers
         throwIfUnreachable();
-        return new ArrayList<>(aggregatedDevices.values());
+    }
+
+    /**
+     * Copies of the given rooms and their room devices, so the caller owns what it gets: later cycles, webhook events and controls never
+     * change them. Taken under the adapter's lock, which {@link #setRoomInCall} holds, and each room's lock, which the details collection
+     * holds while it replaces the room's properties.
+     */
+    private synchronized List<AggregatedDevice> snapshot(Set<String> roomIds) {
+        List<AggregatedDevice> copies = new ArrayList<>();
+        for (Map.Entry<String, AggregatedDevice> entry : aggregatedDevices.entrySet()) {
+            AggregatedDevice device = entry.getValue();
+            if (!roomIds.contains(entry.getKey().startsWith(ROOM_DEVICE_ID_PREFIX) ? roomIdOf(device) : entry.getKey())) {
+                continue;
+            }
+            synchronized (device) {
+                copies.add(copyOf(device));
+            }
+        }
+        return copies;
+    }
+
+    private static AggregatedDevice copyOf(AggregatedDevice source) {
+        AggregatedDevice copy = new AggregatedDevice();
+        copy.setDeviceId(source.getDeviceId());
+        copy.setDeviceName(source.getDeviceName());
+        copy.setDeviceMake(source.getDeviceMake());
+        copy.setDeviceModel(source.getDeviceModel());
+        copy.setDeviceType(source.getDeviceType());
+        copy.setCategory(source.getCategory());
+        copy.setType(source.getType());
+        copy.setDeviceOnline(source.getDeviceOnline());
+        copy.setSerialNumber(source.getSerialNumber());
+        copy.setAviSplAssetId(source.getAviSplAssetId());
+        copy.setOwnerAssetId(source.getOwnerAssetId());
+        copy.setTimestamp(source.getTimestamp());
+        copy.setMacAddresses(source.getMacAddresses() == null ? null : new ArrayList<>(source.getMacAddresses()));
+        copy.setStatistics(source.getStatistics() == null ? null : new HashMap<>(source.getStatistics()));
+        copy.setDynamicStatistics(source.getDynamicStatistics() == null ? null : new HashMap<>(source.getDynamicStatistics()));
+        copy.setProperties(source.getProperties() == null ? null : new HashMap<>(source.getProperties()));
+        copy.setControl(source.getControl() == null ? null : new HashMap<>(source.getControl()));
+        copy.setMonitoredStatistics(source.getMonitoredStatistics() == null ? null : new ArrayList<>(source.getMonitoredStatistics()));
+        copy.setControllableProperties(source.getControllableProperties() == null ? null : new ArrayList<>(source.getControllableProperties()));
+        return copy;
+    }
+
+    /**
+     * Requests an OAuth token if there is none or it is half expired; concurrent callers wait for one request.
+     */
+    private void ensureAuthorized() throws Exception {
+        Authorization current = authorization;
+        if (current != null && !current.updateRequired()) {
+            return;
+        }
+        authorizationLock.lock();
+        try {
+            if (authorization == null || authorization.updateRequired()) {
+                logDebugMessage("Unable to find oAuthAccessToken, regenerating.");
+                authenticate();
+            }
+        } finally {
+            authorizationLock.unlock();
+        }
+    }
+
+    /** The monitoring interval in ms; 60 s on Cloud Connector versions without {@code getMonitoringRate}. */
+    private long monitoringRateMillis() {
+        try {
+            return getMonitoringRate() * 60000L;
+        } catch (NoSuchMethodError nsme) {
+            logger.warn("Unsupported feature: getMonitoringRate isn't available on current Cloud Connector version.", nsme);
+            return 60000L;
+        }
+    }
+
+    /**
+     * Retrieves {@code webhookSecretToken}
+     *
+     * @return value of {@link #webhookSecretToken}
+     */
+    public String getWebhookSecretToken() {
+        return webhookSecretToken;
+    }
+
+    /**
+     * Sets {@code webhookSecretToken}
+     *
+     * @param webhookSecretToken the {@code webhookSecretToken} field
+     */
+    public void setWebhookSecretToken(String webhookSecretToken) {
+        this.webhookSecretToken = webhookSecretToken;
+    }
+
+    /**
+     * Judges a Zoom request before the host queues it: a request not signed with {@link #webhookSecretToken} (or too old to
+     * be fresh) is refused; endpoint.url_validation is answered with the HMAC of its plainToken and not delivered; every
+     * other event goes on to {@link #digest(List)}. Uses the secret only, so it is safe next to a running poll.
+     */
+    @Override
+    public WebhookReply receive(WebhookRequest request) throws Exception {
+        String secret = webhookSecretToken;
+        if (StringUtils.isNullOrEmpty(secret)) {
+            return WebhookReply.reject(401, "no webhook secret token configured");
+        }
+        if (!ZoomWebhookSignature.valid(secret, request.getHeaders().get("x-zm-request-timestamp"), request.getBody(),
+                request.getHeaders().get("x-zm-signature"), java.time.Instant.now())) {
+            return WebhookReply.reject(401, "invalid or stale x-zm-signature");
+        }
+        JsonNode event = new ObjectMapper().readTree(request.getBody());
+        if ("endpoint.url_validation".equals(event.path("event").asText())) {
+            String plainToken = event.path("payload").path("plainToken").asText();
+            ObjectNode answer = new ObjectMapper().createObjectNode();
+            answer.put("plainToken", plainToken);
+            answer.put("encryptedToken", ZoomWebhookSignature.hmacHex(secret, plainToken));
+            return WebhookReply.answer(200, "application/json", answer.toString());
+        }
+        return WebhookReply.accept();
+    }
+
+    /**
+     * Classifies Zoom webhook events and says which rooms the host should poll; nothing is reported by an event itself. Only the
+     * kept rooms count (a meeting's room by its user id, a zoomroom event's by its room id or user id); other rooms are logged and skipped.
+     * <ul>
+     * <li>meeting.started / ended, participant_joined / left: the room's {@link EndpointStatistics#setInCall(Boolean) inCall}, timed by the
+     * event, is kept for the poll the room gets once Zoom has settled (the metrics lag behind the meeting);</li>
+     * <li>zoomroom.alert / delayed_alert: the room is polled, its online comes from the rooms list;</li>
+     * <li>zoomroom.updated: the room is polled. zoomroom.created / deleted: the inventory changed; a deleted kept room is polled too.</li>
+     * </ul>
+     * An inCall value holds until a metrics retrieval at least {@link #WEBHOOK_OVERRIDE_SETTLE_MS} after the event, from then on
+     * the metrics' room status is reported again. An event older than the room's current webhook value is skipped
+     * (out-of-order delivery), and redeliveries are skipped by sequence. An unparseable or unknown event is logged and
+     * skipped rather than thrown: it would never parse on redelivery either, and must not hold back the rest of the batch.
+     */
+    @Override
+    public DigestPlan digest(List<WebhookEvent> events) throws Exception {
+        DigestPlan.Builder plan = DigestPlan.builder();
+        long highest = lastDigestedSequence;
+        for (WebhookEvent event : events) {
+            if (event.getSequence() <= lastDigestedSequence) {
+                continue; // already folded in (at-least-once redelivery)
+            }
+            highest = Math.max(highest, event.getSequence());
+            ZoomWebhookEvent parsed;
+            try {
+                parsed = ZoomWebhookEvent.parse(event.getBody());
+            } catch (IllegalArgumentException e) {
+                logger.warn(String.format("Webhook event %s skipped: %s", event.getSequence(), e.getMessage()));
+                continue;
+            }
+            long at = parsed.getOccurredAt() != null ? parsed.getOccurredAt().toEpochMilli()
+                    : event.getReceivedAt() != null ? event.getReceivedAt().getTime() : System.currentTimeMillis();
+            switch (parsed.getType()) {
+                case MEETING_STARTED:
+                    applyMeetingEvent(event.getSequence(), parsed, true, at, plan);
+                    break;
+                case MEETING_ENDED:
+                    applyMeetingEvent(event.getSequence(), parsed, false, at, plan);
+                    endJoinedMeeting(event.getSequence(), parsed, at, plan);
+                    break;
+                case PARTICIPANT_JOINED:
+                    applyParticipantEvent(event.getSequence(), parsed, true, at, plan);
+                    break;
+                case PARTICIPANT_LEFT:
+                    applyParticipantEvent(event.getSequence(), parsed, false, at, plan);
+                    break;
+                case ROOM_ALERT:
+                    pollKeptRoom(event.getSequence(), parsed, plan);
+                    break;
+                case ROOM_UPDATED:
+                    pollKeptRoom(event.getSequence(), parsed, plan);
+                    break;
+                case ROOM_CREATED:
+                    plan.inventoryChanged();
+                    break;
+                case ROOM_DELETED:
+                    plan.inventoryChanged();
+                    pollKeptRoom(event.getSequence(), parsed, plan);
+                    break;
+                case URL_VALIDATION:
+                    logger.warn(String.format("Webhook event %s is Zoom's endpoint.url_validation: it must be answered by the receiving service, skipped", event.getSequence()));
+                    break;
+                default:
+                    logger.info(String.format("Webhook event %s of type %s ignored", event.getSequence(), parsed.getRawType()));
+            }
+        }
+        lastDigestedSequence = highest;
+        return plan.build();
+    }
+
+    private void applyMeetingEvent(long sequence, ZoomWebhookEvent event, boolean inCall, long at, DigestPlan.Builder plan) {
+        String roomId = resolveRoomId(event.getHostId());
+        if (roomId == null) {
+            logDebugMessage(String.format("Webhook event %s (meeting %s) is hosted by %s, not a monitored room's user, skipped", sequence, event.getMeetingId(), event.getHostId()));
+            return;
+        }
+        applyInCall(sequence, roomId, inCall, at, event.getMeetingId(), plan);
+    }
+
+    /**
+     * A room joining or leaving someone else's meeting: the participant's user id is the room's user id. A join is remembered,
+     * so that the meeting's end also ends the room's call.
+     */
+    private void applyParticipantEvent(long sequence, ZoomWebhookEvent event, boolean inCall, long at, DigestPlan.Builder plan) {
+        String roomId = resolveRoomId(event.getParticipantUserId());
+        if (roomId == null) {
+            logDebugMessage(String.format("Webhook event %s (meeting %s): participant %s is not a monitored room's user, skipped", sequence, event.getMeetingId(), event.getParticipantUserId()));
+            return;
+        }
+        if (inCall && event.getMeetingId() != null) {
+            joinedMeetings.put(roomId, event.getMeetingId());
+        } else {
+            joinedMeetings.remove(roomId);
+        }
+        applyInCall(sequence, roomId, inCall, at, event.getMeetingId(), plan);
+    }
+
+    /**
+     * Ends the call of every room that joined the meeting that just ended.
+     */
+    private void endJoinedMeeting(long sequence, ZoomWebhookEvent event, long at, DigestPlan.Builder plan) {
+        if (event.getMeetingId() == null) {
+            return;
+        }
+        for (Map.Entry<String, String> joined : joinedMeetings.entrySet()) {
+            if (event.getMeetingId().equals(joined.getValue()) && joinedMeetings.remove(joined.getKey(), joined.getValue())) {
+                applyInCall(sequence, joined.getKey(), false, at, event.getMeetingId(), plan);
+            }
+        }
+    }
+
+    /** Keeps the room's inCall from a meeting event for its next poll, and asks for that poll. */
+    private void applyInCall(long sequence, String roomId, boolean inCall, long at, String meetingId, DigestPlan.Builder plan) {
+        InCallOverride current = webhookInCallOverrides.get(roomId);
+        if (current != null && current.at > at) {
+            logger.info(String.format("Webhook event %s for room %s is older than the room's last event, skipped", sequence, roomId));
+            return;
+        }
+        webhookInCallOverrides.put(roomId, new InCallOverride(inCall, at));
+        AggregatedDevice room = aggregatedDevices.get(roomId);
+        if (room != null) {
+            setRoomInCall(room, inCall, true);
+        }
+        plan.pollDevice(roomId);
+        logger.info(String.format("Webhook event %s: room %s inCall=%s (meeting %s)", sequence, roomId, inCall, meetingId));
+    }
+
+    /** Asks the host to poll the kept room a zoomroom event names. */
+    private void pollKeptRoom(long sequence, ZoomWebhookEvent event, DigestPlan.Builder plan) {
+        String roomId = keptRoom(sequence, event);
+        if (roomId != null) {
+            plan.pollDevice(roomId);
+        }
+    }
+
+    /**
+     * The kept room a zoomroom event names by its {@code object.id}: the room's id or its user id; {@code null}, logged, if no kept room.
+     */
+    private String keptRoom(long sequence, ZoomWebhookEvent event) {
+        String id = event.getObjectId();
+        String roomId = id != null && aggregatedDevices.containsKey(id) ? id : resolveRoomId(id);
+        if (roomId == null) {
+            logDebugMessage(String.format("Webhook event %s (%s) names %s, not a monitored room, skipped", sequence, event.getRawType(), id));
+        }
+        return roomId;
+    }
+
+    /**
+     * Room id for a Zoom user id: the room whose user id ({@link AggregatedDevice#getSerialNumber()}) it is; {@code null} if
+     * no monitored room has that user.
+     */
+    private String resolveRoomId(String hostId) {
+        if (hostId == null) {
+            return null;
+        }
+        for (Map.Entry<String, AggregatedDevice> entry : aggregatedDevices.entrySet()) {
+            if (!entry.getKey().startsWith(ROOM_DEVICE_ID_PREFIX) && hostId.equals(entry.getValue().getSerialNumber())) {
+                return entry.getKey();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Sets the room's inCall: the webhook value if one is in effect for the room, else {@code metricsInCall}.
+     *
+     * @param room cached room
+     * @param metricsInCall in-call status according to the room status from the metrics
+     */
+    private void applyRoomInCall(AggregatedDevice room, boolean metricsInCall) {
+        InCallOverride override = webhookInCallOverrides.get(room.getDeviceId());
+        if (override != null) {
+            setRoomInCall(room, override.inCall, true);
+        } else {
+            setRoomInCall(room, metricsInCall);
+        }
     }
 
     /**
@@ -1618,45 +2372,84 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
      * csv list of Location Names, e.g "Country/Region1", "State1" etc.
      * <p>
      *
+     * @return every room id Zoom listed, subscribed or not; {@code null} if the list is in cooldown
      * @throws Exception if a communication error occurs
      */
-    private void fetchDevicesList() throws Exception {
+    private Set<String> fetchDevicesList() throws Exception {
         long currentTimestamp = System.currentTimeMillis();
         if (validDeviceMetaDataRetrievalPeriodTimestamp > currentTimestamp) {
             logDebugMessage(String.format("General devices metadata retrieval is in cooldown. %s seconds left",
                     (validDeviceMetaDataRetrievalPeriodTimestamp - currentTimestamp) / 1000));
-            return;
+            return null;
         }
         validDeviceMetaDataRetrievalPeriodTimestamp = currentTimestamp + deviceMetaDataRetrievalTimeout;
 
-        List<String> retrievedRoomIds = new ArrayList<>();
-        fetchRooms(retrievedRoomIds);
-        aggregatedDevices.keySet().removeIf(existingDevice -> !retrievedRoomIds.contains(existingDevice) && !existingDevice.startsWith(ROOM_DEVICE_ID_PREFIX));
-
-        if (includeRoomDevices){
-            fetchRoomDevices(retrievedRoomIds);
-        }
-        // Remove rooms that were not populated by the API
-        if (retrievedRoomIds.isEmpty()) {
-            // If all the devices were not populated for any specific reason (no devices available, filtering, etc)
-            aggregatedDevices.clear();
-        }
-        aggregatedDevices.keySet().removeIf(deviceId -> !retrievedRoomIds.contains(deviceId));
+        List<String> listedRoomIds = new ArrayList<>();
+        Set<String> zoomRoomIds = fetchRooms(listedRoomIds);
+        Set<String> retrievedRoomIds = new HashSet<>(listedRoomIds);
+        // Rooms Zoom no longer lists (or the subscription left out) go, and so do their devices; a kept room's devices are listed again
+        // with the room's details
+        aggregatedDevices.entrySet().removeIf(entry -> entry.getKey().startsWith(ROOM_DEVICE_ID_PREFIX)
+                ? !includeRoomDevices || !retrievedRoomIds.contains(roomIdOf(entry.getValue())) || !subscribed(entry.getValue().getDeviceId())
+                : !retrievedRoomIds.contains(entry.getKey()));
         // Room errors are keyed by room id: drop the ones of rooms that are gone
         knownErrors.keySet().removeIf(key -> !GLOBAL_ERROR_KEYS.contains(key) && !aggregatedDevices.containsKey(key));
+        webhookInCallOverrides.keySet().removeIf(roomId -> !aggregatedDevices.containsKey(roomId));
+        joinedMeetings.keySet().removeIf(roomId -> !aggregatedDevices.containsKey(roomId));
+        Set<String> deviceIds = aggregatedDevices.values().stream().map(AggregatedDevice::getDeviceId).collect(Collectors.toSet());
+        observedAt.keySet().retainAll(deviceIds);
+        detailsCollectedAt.keySet().retainAll(deviceIds);
         nextDevicesCollectionIterationTimestamp = System.currentTimeMillis();
 
         knownErrors.remove(PropertyNameConstants.ROOMS_LIST_RETRIEVAL_ERROR_KEY);
         unreachableErrors.remove(PropertyNameConstants.ROOMS_LIST_RETRIEVAL_ERROR_KEY);
         logDebugMessage("Fetched devices list: " + aggregatedDevices);
+        return zoomRoomIds;
     }
 
     /**
-     * Retrieve Zoom Room devices and add them to an {@link #aggregatedDevices} list, with "room_device" prefix to the id
+     * Retrieve the rooms list and merge the subscribed rooms into {@link #aggregatedDevices}
      * @param retrievedRoomIds list of retrieved device ids to keep track of
+     * @return every room id Zoom listed, subscribed or not
      * @throws Exception if any error occurs
      * */
-    private void fetchRooms(List<String> retrievedRoomIds) throws Exception {
+    private Set<String> fetchRooms(List<String> retrievedRoomIds) throws Exception {
+        List<AggregatedDevice> zoomRooms = listRooms();
+        long listedAt = System.currentTimeMillis();
+        Set<String> subscribed = subscription;
+        zoomRooms.forEach(aggregatedDevice -> {
+            String deviceId = aggregatedDevice.getDeviceId();
+            if (subscribed != null && !subscribed.contains(deviceId)) {
+                // not monitored through this connection: never asked about, and dropped from the cache by the caller
+                return;
+            }
+            retrievedRoomIds.add(deviceId);
+            Map<String, Long> times = observedAt.computeIfAbsent(deviceId, id -> new ConcurrentHashMap<>());
+            if (aggregatedDevices.containsKey(deviceId)) {
+                // The rooms list is the source of the room's name and status: a room renamed in Zoom is renamed here too
+                AggregatedDevice cachedRoom = aggregatedDevices.get(deviceId);
+                cachedRoom.setDeviceOnline(aggregatedDevice.getDeviceOnline());
+                cachedRoom.setDeviceName(aggregatedDevice.getDeviceName());
+            } else {
+                aggregatedDevices.put(deviceId, aggregatedDevice);
+                if (aggregatedDevice.getProperties() != null) {
+                    aggregatedDevice.getProperties().keySet().forEach(key -> times.put(key, listedAt));
+                }
+            }
+            times.put(ONLINE_KEY, listedAt);
+        });
+
+        logDebugMessage("Updated ZoomRooms devices metadata: " + aggregatedDevices);
+        return zoomRooms.stream().map(AggregatedDevice::getDeviceId).collect(Collectors.toSet());
+    }
+
+    /**
+     * Requests the rooms list, with the {@link #zoomRoomLocations} and {@link #zoomRoomTypes} filters; leaves the cache alone.
+     *
+     * @return every room Zoom lists
+     * @throws Exception if any error occurs
+     */
+    private List<AggregatedDevice> listRooms() throws Exception {
         List<String> supportedLocationIds = new ArrayList<>();
         boolean zoomRoomLocationsProvided = !StringUtils.isNullOrEmpty(zoomRoomLocations);
         if (zoomRoomLocationsProvided) {
@@ -1699,120 +2492,97 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
         } else {
             processPaginatedZoomRoomsRetrieval(null, zoomRooms);
         }
-
-        zoomRooms.forEach(aggregatedDevice -> {
-            String deviceId = aggregatedDevice.getDeviceId();
-            retrievedRoomIds.add(deviceId);
-            if (aggregatedDevices.containsKey(deviceId)) {
-                // The rooms list is the source of the room's name and status: a room renamed in Zoom is renamed here too
-                AggregatedDevice cachedRoom = aggregatedDevices.get(deviceId);
-                cachedRoom.setDeviceOnline(aggregatedDevice.getDeviceOnline());
-                cachedRoom.setDeviceName(aggregatedDevice.getDeviceName());
-            } else {
-                aggregatedDevices.put(deviceId, aggregatedDevice);
-            }
-        });
-
-        logDebugMessage("Updated ZoomRooms devices metadata: " + aggregatedDevices);
+        return zoomRooms;
     }
 
     /**
-     * Retrieve Zoom Room devices and add them to an {@link #aggregatedDevices} list, with "room_device" prefix to the id 0
+     * Replaces the room's devices in {@link #aggregatedDevices} with the subscribed ones Zoom has just listed, each timed by the response.
      *
-     * @param retrievedRoomIds list to add room ids to
-     * */
-    private void fetchRoomDevices(List<String> retrievedRoomIds) throws Exception {
-        for(String roomId: aggregatedDevices.keySet()) {
-            try {
-                retrievedRoomIds.addAll(updateAndRetrieveRoomDevices(roomId));
-            } catch (Exception e) {
-                // Keep this room's devices from the last successful list; the room's own collection reports the error
-                logger.error(String.format("Unable to retrieve the devices of room %s, keeping the last known ones.", roomId), e);
-                aggregatedDevices.forEach((deviceId, device) -> {
-                    if (deviceId.startsWith(ROOM_DEVICE_ID_PREFIX) && device.getProperties() != null
-                            && roomId.equals(device.getProperties().get("ZoomRoomId"))) {
-                        retrievedRoomIds.add(deviceId);
-                    }
-                });
+     * @param roomId     room the devices belong to
+     * @param devices    the room's devices as Zoom listed them, {@code null} for none
+     * @param receivedAt when the response came
+     */
+    private void updateRoomDevices(String roomId, JsonNode devices, long receivedAt) {
+        Set<String> listed = new HashSet<>();
+        if (devices != null) {
+            for (JsonNode node : devices) {
+                AggregatedDevice device = roomDevice(roomId, node, aggregatedDevices.get(roomId));
+                if (device == null || !subscribed(device.getDeviceId())) {
+                    continue;
+                }
+                device.setTimestamp(receivedAt);
+                Map<String, Long> times = new ConcurrentHashMap<>();
+                device.getProperties().keySet().forEach(key -> times.put(key, receivedAt));
+                times.put(ONLINE_KEY, receivedAt);
+                observedAt.put(device.getDeviceId(), times);
+                listed.add(ROOM_DEVICE_ID_PREFIX + device.getDeviceId());
+                aggregatedDevices.put(ROOM_DEVICE_ID_PREFIX + device.getDeviceId(), device);
             }
         }
+        aggregatedDevices.entrySet().removeIf(entry -> entry.getKey().startsWith(ROOM_DEVICE_ID_PREFIX) && !listed.contains(entry.getKey())
+                && roomId.equals(roomIdOf(entry.getValue())));
     }
 
     /**
-     * Retrieve information of cached room devices and update it
+     * A room device as Zoom lists it in {@code rooms/{roomId}/devices}.
      *
-     * @param roomId to update room devices for
-     * @return list of collected deviceIds
-     * @throws Exception if an error occurs during zoom API communication
-     * */
-    private List<String> updateAndRetrieveRoomDevices(String roomId) throws Exception {
-        List<String> collectedDeviceIds = new ArrayList<>();
-        if (roomId.startsWith(ROOM_DEVICE_ID_PREFIX)) {
-            return collectedDeviceIds;
+     * @param roomId room the device belongs to
+     * @param node   the device's entry of the response
+     * @param room   the room, whose call the device follows when {@link #includeRoomDevicesInCalls} is on; may be {@code null}
+     * @return the device, {@code null} if the entry has no id
+     */
+    private AggregatedDevice roomDevice(String roomId, JsonNode node, AggregatedDevice room) {
+        String deviceId = node.at(PropertyNameConstants.ID_PATH).asText();
+        if (StringUtils.isNullOrEmpty(deviceId)) {
+            return null;
         }
-        processPaginatedResponse(String.format(ZOOM_ROOM_DEVICES_URL, roomId), roomRequestPageSize, roomDevice -> {
-            ArrayNode devices = (ArrayNode) roomDevice.at(PropertyNameConstants.DEVICES_PATH);
-            if (!devices.isMissingNode() && !devices.isEmpty()) {
-                devices.forEach(jsonNode -> {
-                    AggregatedDevice device = new AggregatedDevice();
-                    Map<String, String> deviceProperties = new HashMap<>();
+        AggregatedDevice device = new AggregatedDevice();
+        Map<String, String> deviceProperties = new HashMap<>();
+        device.setDeviceId(deviceId);
 
-                    String deviceId = jsonNode.at(PropertyNameConstants.ID_PATH).asText();
-                    if (StringUtils.isNullOrEmpty(deviceId)){
-                        return;
-                    }
-                    device.setDeviceId(deviceId);
+        String serialNumber = node.at(PropertyNameConstants.SERIAL_NUMBER_PATH).asText();
+        String deviceHostname = node.at(PropertyNameConstants.HOSTNAME_PATH).asText();
+        String roomName = node.at(PropertyNameConstants.ROOM_NAME_PATH).asText();
+        if (StringUtils.isNotNullOrEmpty(deviceHostname)) {
+            device.setDeviceName(String.format(PropertyNameConstants.ROOM_DEVICE_NAME_PATTERN, roomName, deviceHostname));
+        } else {
+            device.setDeviceName(String.format(PropertyNameConstants.ROOM_DEVICE_NAME_PATTERN, roomName, serialNumber));
+        }
 
-                    String serialNumber = jsonNode.at(PropertyNameConstants.SERIAL_NUMBER_PATH).asText();
-                    String deviceHostname = jsonNode.at(PropertyNameConstants.HOSTNAME_PATH).asText();
-                    String roomName = jsonNode.at(PropertyNameConstants.ROOM_NAME_PATH).asText();
-                    if (StringUtils.isNotNullOrEmpty(deviceHostname)) {
-                        device.setDeviceName(String.format(PropertyNameConstants.ROOM_DEVICE_NAME_PATTERN, roomName, deviceHostname));
-                    } else {
-                        device.setDeviceName(String.format(PropertyNameConstants.ROOM_DEVICE_NAME_PATTERN, roomName, serialNumber));
-                    }
+        device.setSerialNumber(serialNumber);
+        device.setDeviceModel(node.at(PropertyNameConstants.MODEL_PATH).asText());
 
-                    device.setSerialNumber(serialNumber);
-                    device.setDeviceModel(jsonNode.at(PropertyNameConstants.MODEL_PATH).asText());
+        String rawDeviceType = capitalizeFirst(node.at(PropertyNameConstants.TYPE_PATH).asText());
+        String rawDeviceManufacturer = capitalizeFirst(node.at(PropertyNameConstants.MANUFACTURER_PATH).asText());
 
-                    String rawDeviceType = capitalizeFirst(jsonNode.at(PropertyNameConstants.TYPE_PATH).asText());
-                    String rawDeviceManufacturer = capitalizeFirst(jsonNode.at(PropertyNameConstants.MANUFACTURER_PATH).asText());
+        if (StringUtils.isNullOrEmpty(rawDeviceType)) {
+            rawDeviceType = "Computer";
+        }
+        if (StringUtils.isNullOrEmpty(rawDeviceManufacturer)) {
+            rawDeviceManufacturer = "Other";
+        }
+        applyDeviceFieldMapping(device, rawDeviceType, rawDeviceManufacturer);
 
-                    if (StringUtils.isNullOrEmpty(rawDeviceType)) {
-                        rawDeviceType = "Computer";
-                    }
-                    if (StringUtils.isNullOrEmpty(rawDeviceManufacturer)) {
-                        rawDeviceManufacturer = "Other";
-                    }
-                    applyDeviceFieldMapping(device, rawDeviceType, rawDeviceManufacturer);
+        device.setDeviceOnline(DeviceStatus.isOnline(node.at(PropertyNameConstants.STATUS_PATH).asText()));
+        List<String> macAddresses = new ArrayList<>();
+        for (JsonNode macAddress : node.at(PropertyNameConstants.MAC_ADDRESS_PATH)) {
+            macAddresses.add(validateAndFormatMACAddress(macAddress.asText()));
+        }
+        device.setMacAddresses(macAddresses);
 
-                    device.setDeviceOnline(DeviceStatus.isOnline(jsonNode.at(PropertyNameConstants.STATUS_PATH).asText()));
-                    List<String> macAddresses = new ArrayList<>();
-                    for (JsonNode macAddress : jsonNode.at(PropertyNameConstants.MAC_ADDRESS_PATH)) {
-                        macAddresses.add(validateAndFormatMACAddress(macAddress.asText()));
-                    }
-                    device.setMacAddresses(macAddresses);
+        deviceProperties.put(PropertyNameConstants.DEVICE_SYSTEM_KEY, node.at(PropertyNameConstants.SYSTEM_PATH).asText());
+        deviceProperties.put(PropertyNameConstants.DEVICE_APP_VERSION_KEY, node.at(PropertyNameConstants.APP_VERSION_PATH).asText());
+        deviceProperties.put(PropertyNameConstants.DEVICE_FIRMWARE_KEY, node.at(PropertyNameConstants.FIRMWARE_PATH).asText());
+        deviceProperties.put(PropertyNameConstants.DEVICE_IP_ADDRESS_KEY, node.at(PropertyNameConstants.IP_ADDRESS_PATH).asText());
+        deviceProperties.put(PropertyNameConstants.DEVICE_DEVICE_TYPE_KEY, node.at(PropertyNameConstants.TYPE_PATH).asText());
+        deviceProperties.put("UpdateTime", String.valueOf(new Date()));
+        deviceProperties.put(ZOOM_ROOM_ID_PROPERTY, roomId);
+        device.setProperties(deviceProperties);
 
-                    deviceProperties.put(PropertyNameConstants.DEVICE_SYSTEM_KEY, jsonNode.at(PropertyNameConstants.SYSTEM_PATH).asText());
-                    deviceProperties.put(PropertyNameConstants.DEVICE_APP_VERSION_KEY, jsonNode.at(PropertyNameConstants.APP_VERSION_PATH).asText());
-                    deviceProperties.put(PropertyNameConstants.DEVICE_FIRMWARE_KEY, jsonNode.at(PropertyNameConstants.FIRMWARE_PATH).asText());
-                    deviceProperties.put(PropertyNameConstants.DEVICE_IP_ADDRESS_KEY, jsonNode.at(PropertyNameConstants.IP_ADDRESS_PATH).asText());
-                    deviceProperties.put(PropertyNameConstants.DEVICE_DEVICE_TYPE_KEY, jsonNode.at(PropertyNameConstants.TYPE_PATH).asText());
-                    deviceProperties.put("UpdateTime", String.valueOf(new Date()));
-                    deviceProperties.put("ZoomRoomId", roomId);
-                    device.setProperties(deviceProperties);
-
-                    String roomDeviceId = ROOM_DEVICE_ID_PREFIX + device.getDeviceId();
-                    if (includeRoomDevicesInCalls) {
-                        AggregatedDevice parentDevice = aggregatedDevices.get(roomId);
-                        applyParentEndpointStatisticsToDevice(parentDevice, device);
-                    }
-                    collectedDeviceIds.add(roomDeviceId);
-                    aggregatedDevices.put(roomDeviceId, device);
-                });
-            }
-        });
-        return collectedDeviceIds;
+        if (includeRoomDevicesInCalls) {
+            applyParentEndpointStatisticsToDevice(room, device);
+        }
+        return device;
     }
 
     /**
@@ -2086,12 +2856,12 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
      * @param roomId Id of zoom room
      * @throws Exception if any error occurs
      */
-    private void populateDeviceDetails(String roomId) throws Exception {
+    private boolean populateDeviceDetails(String roomId) throws Exception {
         logDebugMessage("Fetching room details for device " + roomId);
         AggregatedDevice aggregatedZoomRoomDevice = aggregatedDevices.get(roomId);
         if (aggregatedZoomRoomDevice == null) {
             logDebugMessage("Unable to find cached room with id " + roomId);
-            return;
+            return false;
         }
         // To restore properties that were here before, but to override the rest
         Map<String, String> controlValues = new HashMap<>();
@@ -2101,7 +2871,7 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
             properties = new HashMap<>(aggregatedZoomRoomDevice.getProperties());
         }
         try {
-            collectDeviceDetails(roomId, aggregatedZoomRoomDevice, properties, controlValues);
+            return collectDeviceDetails(roomId, aggregatedZoomRoomDevice, properties, controlValues);
         } finally {
             controlValuesDuringCollection.remove(roomId, controlValues);
         }
@@ -2115,12 +2885,15 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
      * @param aggregatedZoomRoomDevice cached room
      * @param properties               copy of the room's properties
      * @param controlValues            control values set during this collection, see {@link #controlValuesDuringCollection}
+     * @return {@code true} if no group of the room kept values from an earlier cycle
      * @throws Exception if any error occurs
      */
-    private void collectDeviceDetails(String roomId, AggregatedDevice aggregatedZoomRoomDevice, Map<String, String> properties,
+    private boolean collectDeviceDetails(String roomId, AggregatedDevice aggregatedZoomRoomDevice, Map<String, String> properties,
             Map<String, String> controlValues) throws Exception {
 
         Map<String, String> roomMetricsProperties = zoomRoomsMetricsData.get(roomId);
+        // When this collection's values came from Zoom; merged into observedAt together with the properties
+        Map<String, Long> times = new HashMap<>();
 
         if (roomMetricsProperties != null) {
             cleanupStaleProperties(properties, PropertyNameConstants.ROOM_STATUS_GROUP);
@@ -2132,49 +2905,85 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
             properties.putAll(processedMetricsProperties);
             properties.putAll(roomMetricsProperties);
             properties.remove(PropertyNameConstants.METRICS_ISSUES);
+
+            Long metricsAt = metricsObservedAt.get(roomId);
+            if (metricsAt != null) {
+                processedMetricsProperties.keySet().forEach(key -> times.put(key, metricsAt));
+                roomMetricsProperties.keySet().forEach(key -> times.put(key, metricsAt));
+                // The metrics have had time to reflect the webhook-reported meeting start / end: their room status applies again
+                InCallOverride override = webhookInCallOverrides.get(roomId);
+                if (override != null && metricsAt - override.at >= WEBHOOK_OVERRIDE_SETTLE_MS) {
+                    webhookInCallOverrides.remove(roomId, override);
+                }
+            }
         }
 
         // Each group is collected on its own: a group that fails keeps its last values (or none) and is reported,
         // the other groups of the room are still collected
         List<String> failedGroups = new ArrayList<>();
+        boolean fresh = true;
         if (properties.containsKey(PropertyNameConstants.METRICS_ROOM_STATUS) && properties.get(PropertyNameConstants.METRICS_ROOM_STATUS).equals("InMeeting")) {
-            collectRoomGroup(roomId, "LiveMeeting", failedGroups, () -> retrieveZoomRoomMetricsDetails(roomId, properties),
+            Group liveMeeting = collectRoomGroup(roomId, "LiveMeeting", failedGroups, () -> retrieveZoomRoomMetricsDetails(roomId, properties),
                     () -> validLiveMeetingsDataRetrievalPeriodTimestamps.remove(roomId));
-            setRoomInCall(aggregatedZoomRoomDevice, true);
+            fresh &= liveMeeting != Group.STALE;
+            if (liveMeeting == Group.FETCHED) {
+                observed(times, properties, PropertyNameConstants.LIVE_MEETING_GROUP);
+            }
+            applyRoomInCall(aggregatedZoomRoomDevice, true);
         } else {
             cleanupStaleProperties(properties, PropertyNameConstants.LIVE_MEETING_GROUP);
-            setRoomInCall(aggregatedZoomRoomDevice, false);
+            applyRoomInCall(aggregatedZoomRoomDevice, false);
         }
 
         if (!excludePropertyGroups.contains("RoomUserDetails")) {
             String roomUserId = aggregatedZoomRoomDevice.getSerialNumber();
-            collectRoomGroup(roomId, "RoomUserDetails", failedGroups, () -> populateRoomUserDetails(roomUserId, properties),
+            Group userDetails = collectRoomGroup(roomId, "RoomUserDetails", failedGroups, () -> populateRoomUserDetails(roomUserId, properties),
                     () -> validUserDetailsDataRetrievalPeriodTimestamps.remove(roomUserId));
+            fresh &= userDetails != Group.STALE;
+            if (userDetails == Group.FETCHED) {
+                observed(times, properties, PropertyNameConstants.ROOM_USER_DETAILS_GROUP);
+            }
         }
         List<AdvancedControllableProperty> controllableProperties = aggregatedZoomRoomDevice.getControllableProperties();
-        if (!excludePropertyGroups.contains("RoomDevices")) {
-            collectRoomGroup(roomId, "RoomDevices", failedGroups, () -> retrieveGroupedRoomDevicesInformation(roomId, properties),
+        boolean roomDevicesGroup = !excludePropertyGroups.contains("RoomDevices");
+        // one request for the group and the room devices alike
+        if (roomDevicesGroup || includeRoomDevices) {
+            Group roomDevices = collectRoomGroup(roomId, "RoomDevices", failedGroups,
+                    () -> retrieveGroupedRoomDevicesInformation(roomId, properties, roomDevicesGroup),
                     () -> validRoomDevicesDataRetrievalPeriodTimestamps.remove(roomId));
+            fresh &= roomDevices != Group.STALE;
+            if (roomDevices == Group.FETCHED && roomDevicesGroup) {
+                // the group also sets the room's online, see retrieveGroupedRoomDevicesInformation
+                times.put(ONLINE_KEY, observed(times, properties, PropertyNameConstants.ROOM_DEVICES_GROUP));
+            }
         }
         if (!excludePropertyGroups.contains("RoomControlSettings")) {
-            collectRoomGroup(roomId, "RoomControlSettings", failedGroups, () -> populateRoomSettings(roomId, properties, controllableProperties),
+            Group settings = collectRoomGroup(roomId, "RoomControlSettings", failedGroups,
+                    () -> populateRoomSettings(roomId, properties, controllableProperties),
                     () -> validRoomSettingsDataRetrievalPeriodTimestamps.remove(roomId));
+            fresh &= settings != Group.STALE;
+            if (settings == Group.FETCHED) {
+                observed(times, properties, PropertyNameConstants.ROOM_CONTROLS_ALERT_SETTINGS_GROUP,
+                        PropertyNameConstants.ROOM_CONTROLS_MEETING_SETTINGS_GROUP);
+            }
         }
 
-        if (includeRoomDevices) {
-            collectRoomGroup(roomId, "RoomDevicesList", failedGroups, () -> updateAndRetrieveRoomDevices(roomId), null);
-        }
 
         synchronized (aggregatedZoomRoomDevice) {
             properties.putAll(controlValues);
             aggregatedZoomRoomDevice.setProperties(properties);
             controlValuesDuringCollection.remove(roomId, controlValues);
+            Map<String, Long> roomTimes = observedAt.computeIfAbsent(roomId, id -> new ConcurrentHashMap<>());
+            roomTimes.putAll(times);
+            // a property gone from the room loses its time
+            roomTimes.keySet().removeIf(key -> !ONLINE_KEY.equals(key) && !IN_CALL_KEY.equals(key) && !properties.containsKey(key));
         }
         aggregatedZoomRoomDevice.setControllableProperties(controllableProperties);
         if (!failedGroups.isEmpty()) {
             // Reported by the caller as this room's error (Errors#<roomId>), and cleared once every group succeeds
             throw new RuntimeException(String.join("; ", failedGroups));
         }
+        return fresh;
     }
 
     /**
@@ -2187,17 +2996,36 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
      * @param failedGroups  failures of this room's collection so far, appended to
      * @param collector     the group's collection
      * @param resetCooldown resets the group's cooldown for this room, may be null when the group has none
+     * @return how the group was collected; {@link Group#STALE} if it failed
      */
-    private void collectRoomGroup(String roomId, String group, List<String> failedGroups, RoomGroupCollector collector, Runnable resetCooldown) {
+    private Group collectRoomGroup(String roomId, String group, List<String> failedGroups, RoomGroupCollector collector, Runnable resetCooldown) {
         try {
-            collector.collect();
+            return collector.collect();
         } catch (Exception e) {
             logger.error(String.format("Unable to retrieve %s of room %s.", group, roomId), e);
             failedGroups.add(group + ": " + limitErrorMessageByLength(e.getMessage(), maxErrorLength));
             if (resetCooldown != null) {
                 resetCooldown.run();
             }
+            return Group.STALE;
         }
+    }
+
+    /**
+     * Times every property of the given groups now: Zoom has just answered with them.
+     *
+     * @return the time
+     */
+    private static long observed(Map<String, Long> times, Map<String, String> properties, String... groups) {
+        long now = System.currentTimeMillis();
+        for (String key : properties.keySet()) {
+            for (String group : groups) {
+                if (key.startsWith(group)) {
+                    times.put(key, now);
+                }
+            }
+        }
+        return now;
     }
 
     /**
@@ -2206,8 +3034,20 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
      * @param aggregatedZoomRoomDevice device to change inCall status for
      * @param inCall whether the device is in call or not
      * */
-    private synchronized void setRoomInCall(AggregatedDevice aggregatedZoomRoomDevice, boolean inCall) {
-        if (!includeRoomsMetrics) {
+    private void setRoomInCall(AggregatedDevice aggregatedZoomRoomDevice, boolean inCall) {
+        setRoomInCall(aggregatedZoomRoomDevice, inCall, false);
+    }
+
+    /**
+     * Set zoom room in call status
+     *
+     * @param aggregatedZoomRoomDevice device to change inCall status for
+     * @param inCall whether the device is in call or not
+     * @param fromWebhook the status comes from a webhook event: set even when {@link #includeRoomsMetrics} is off, since
+     *                    it doesn't depend on the metrics
+     * */
+    private synchronized void setRoomInCall(AggregatedDevice aggregatedZoomRoomDevice, boolean inCall, boolean fromWebhook) {
+        if (!includeRoomsMetrics && !fromWebhook) {
             logDebugMessage("includeRoomsMetrics configuration parameter is set to 'false', skipping Zoom Room inCall status update.");
             return;
         }
@@ -2234,7 +3074,7 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
             aggregatedDevices.entrySet().stream().filter(deviceEntry -> deviceEntry.getKey().startsWith(ROOM_DEVICE_ID_PREFIX))
                     .map(Map.Entry::getValue).forEach(aggregatedDevice -> {
                         Map<String, String> deviceProperties = aggregatedDevice.getProperties();
-                        if (deviceProperties != null && roomId.equals(deviceProperties.get("ZoomRoomId"))) {
+                        if (deviceProperties != null && roomId.equals(deviceProperties.get(ZOOM_ROOM_ID_PROPERTY))) {
                             applyParentEndpointStatisticsToDevice(aggregatedZoomRoomDevice, aggregatedDevice);
                         }
                     });
@@ -2248,7 +3088,7 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
      * @param roomUserId id of the room user to populate properties for
      * @param properties map to add statistics to
      */
-    private void populateRoomUserDetails(String roomUserId, Map<String, String> properties) throws Exception {
+    private Group populateRoomUserDetails(String roomUserId, Map<String, String> properties) throws Exception {
         long currentTimestamp = System.currentTimeMillis();
         Long dataRetrievalTimestamp = validUserDetailsDataRetrievalPeriodTimestamps.get(roomUserId);
         long roomUserDetailsProperties = properties.keySet().stream().filter(s -> s.startsWith(PropertyNameConstants.ROOM_USER_DETAILS_GROUP)).count();
@@ -2256,7 +3096,7 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
                 dataRetrievalTimestamp > currentTimestamp) {
             logDebugMessage(String.format("Room User details retrieval is in cooldown. %s seconds left",
                     (dataRetrievalTimestamp - currentTimestamp) / 1000));
-            return;
+            return Group.STALE;
         }
         validUserDetailsDataRetrievalPeriodTimestamps.put(roomUserId, currentTimestamp + roomUserDetailsRetrievalTimeout);
 
@@ -2271,6 +3111,7 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
         }
 
         logDebugMessage("Updated ZoomRooms user details: " + roomUserProperties);
+        return Group.FETCHED;
     }
 
     /**
@@ -2281,10 +3122,10 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
      * @param properties             map to add statistics to
      * @param controllableProperties list of controllable properties, to add controls to
      */
-    private void populateRoomSettings(String roomId, Map<String, String> properties, List<AdvancedControllableProperty> controllableProperties) throws Exception {
+    private Group populateRoomSettings(String roomId, Map<String, String> properties, List<AdvancedControllableProperty> controllableProperties) throws Exception {
         if (!displayRoomSettings) {
             logDebugMessage("Room settings retrieval is switched off by displayRoomSettings property.");
-            return;
+            return Group.SKIPPED;
         }
         Long dataRetrievalTimestamp = validRoomSettingsDataRetrievalPeriodTimestamps.get(roomId);
         long currentTimestamp = System.currentTimeMillis();
@@ -2293,7 +3134,7 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
         if (roomSettingsProperties > 0 && dataRetrievalTimestamp != null && dataRetrievalTimestamp > currentTimestamp) {
             logDebugMessage(String.format("Room settings retrieval is in cooldown. %s seconds left",
                     (dataRetrievalTimestamp - currentTimestamp) / 1000));
-            return;
+            return Group.STALE;
         }
         validRoomSettingsDataRetrievalPeriodTimestamps.put(roomId, currentTimestamp + roomSettingsRetrievalTimeout);
 
@@ -2349,32 +3190,39 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
         properties.putAll(settingsProperties);
         controllableProperties.addAll(settingsControls);
         logDebugMessage("Updated ZoomRooms room settings: " + settingsProperties);
+        return Group.FETCHED;
     }
 
     /**
      * Types of devices: ZoomRoomsComputer, Controller, SchedulingDisplay, ZoomRoomsControlSystem, CompanionWhiteboard
      * Retrieve registered zoom room devices information, group it by type.
      * Calculate number of online/offline devices, display online/offline devices operating systems and app versions.
+     * The same response refreshes the room's devices in the cache when {@link #includeRoomDevices} is on.
      *
      * @param roomId     to get devices for
      * @param properties to save properties to
+     * @param grouped    whether the group's properties (and the room's online) are filled, i.e. the group is not excluded
+     * @return {@link Group#FETCHED} if Zoom listed the room's devices (and the room's online was set from them)
      * @throws Exception if any error occurs
      */
-    private void retrieveGroupedRoomDevicesInformation(String roomId, Map<String, String> properties) throws Exception {
+    private Group retrieveGroupedRoomDevicesInformation(String roomId, Map<String, String> properties, boolean grouped) throws Exception {
         Long dataRetrievalTimestamp = validRoomDevicesDataRetrievalPeriodTimestamps.get(roomId);
         long currentTimestamp = System.currentTimeMillis();
         long roomDevicesProperties = properties.keySet().stream().filter(s -> s.startsWith(PropertyNameConstants.ROOM_DEVICES_GROUP)).count();
-        if (roomDevicesProperties > 0 && dataRetrievalTimestamp != null && dataRetrievalTimestamp > currentTimestamp) {
+        if ((roomDevicesProperties > 0 || !grouped) && dataRetrievalTimestamp != null && dataRetrievalTimestamp > currentTimestamp) {
             logDebugMessage(String.format("Room devices retrieval is in cooldown. %s seconds left",
                     (dataRetrievalTimestamp - currentTimestamp) / 1000));
-            return;
+            return Group.STALE;
         }
         validRoomDevicesDataRetrievalPeriodTimestamps.put(roomId, currentTimestamp + roomDevicesRetrievalTimeout);
 
         JsonNode devices = retrieveRoomDevices(roomId);
+        if (includeRoomDevices) {
+            updateRoomDevices(roomId, devices, System.currentTimeMillis());
+        }
         Map<String, List<Map<String, String>>> deviceGroups = new HashMap<>();
 
-        if (devices != null && devices.isArray()) {
+        if (grouped && devices != null && devices.isArray()) {
             for (JsonNode deviceNode : devices) {
                 Map<String, String> roomDeviceProperties = new HashMap<>();
                 if (deviceNode != null) {
@@ -2430,6 +3278,7 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
             });
         }
         logDebugMessage("Updated ZoomRooms devices properties: " + devices);
+        return devices != null && devices.isArray() ? Group.FETCHED : Group.SKIPPED;
     }
 
     /**
@@ -2495,60 +3344,79 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
      * To have better control over data collection - it is bound to {@link ZoomRoomsAggregatorCommunicator#validMetricsDataRetrievalPeriodTimestamp} variable
      * in order to only fetch this information when {@link ZoomRoomsAggregatorCommunicator#metricsRetrievalTimeout} has exceeded
      *
+     * @return {@code true} if the rooms carry no metrics older than this call: fetched now, or switched off
      * @throws Exception if any error occurs
      */
-    private void retrieveZoomRoomMetrics() throws Exception {
+    private boolean retrieveZoomRoomMetrics() throws Exception {
         long currentTimestamp = System.currentTimeMillis();
+        if (!includeRoomsMetrics) {
+            logDebugMessage("includeRoomsMetrics is set to false, skipping metrics retrieval.");
+            return true;
+        }
         if (zoomRoomsMetricsData.size() > 0 && validMetricsDataRetrievalPeriodTimestamp > currentTimestamp) {
             logDebugMessage(String.format("Metrics retrieval is in cooldown. %s seconds left",
                     (validMetricsDataRetrievalPeriodTimestamp - currentTimestamp) / 1000));
-            return;
-        }
-        if (!includeRoomsMetrics) {
-            logDebugMessage("includeRoomsMetrics is set to false, skipping metrics retrieval.");
-            return;
+            return false;
         }
         if (metricsBlockedUntil > currentTimestamp) {
             logDebugMessage(String.format("Metrics API rate limit reached, metrics retrieval is skipped until %s", Instant.ofEpochMilli(metricsBlockedUntil)));
-            return;
+            return false;
         }
         validMetricsDataRetrievalPeriodTimestamp = currentTimestamp + metricsRetrievalTimeout;
+        boolean fetched = true;
         try {
-            processPaginatedResponse(ZOOM_ROOMS_METRICS_URL, roomMetricsPageSize, (roomsMetrics) -> {
-                if (!roomsMetrics.isNull() && roomsMetrics.has("zoom_rooms")) {
-                    for (JsonNode metric : roomsMetrics.get("zoom_rooms")) {
-                        Map<String, String> metricsData = new HashMap<>();
-                        if (metric != null) {
-                            String roomId = metric.at("/id").asText();
-                            aggregatedDeviceProcessor.applyProperties(metricsData, metric, "ZoomRoomMetrics");
-                            zoomRoomsMetricsData.put(roomId, metricsData);
-
-                            String loadDate = metricsData.get("Metrics#LastStartTime");
-
-                            if (loadDate != null) {
-                                Instant loadDateParsed = Instant.parse(loadDate);
-                                Duration uptime = Duration.between(loadDateParsed, Instant.now());
-
-                                // Cant get seconds due to the language version
-                                metricsData.put(PropertyNameConstants.METRICS_DATA_DEVICE_UPTIME, normalizeUptime(uptime.toMinutes() * 60));
-                                metricsData.put(PropertyNameConstants.METRICS_DATA_DEVICE_UPTIME_MIN, String.valueOf(uptime.toMinutes()));
-                            }
-                            metricsData.put(PropertyNameConstants.METRICS_DATA_RETRIEVED_TIME, dateFormat.format(new Date()));
-                        }
-                    }
-                }
+            fetchMetricsPages((roomId, metrics, at) -> {
+                zoomRoomsMetricsData.put(roomId, metrics);
+                metricsObservedAt.put(roomId, at);
             });
-
             logDebugMessage("Updated ZoomRooms metrics entries: " + zoomRoomsMetricsData);
         } catch (CommandFailureException ex) {
             if (ex.getStatusCode() == 429) {
                 logger.warn(String.format("Rate limit for %s API was reached, cached metrics are kept.", ZOOM_ROOMS_METRICS_URL), ex);
+                fetched = false;
             } else {
                 throw ex;
             }
         }
         knownErrors.remove(PropertyNameConstants.ROOMS_METRICS_RETRIEVAL_ERROR_KEY);
         unreachableErrors.remove(PropertyNameConstants.ROOMS_METRICS_RETRIEVAL_ERROR_KEY);
+        return fetched;
+    }
+
+    /**
+     * Requests every page of the rooms metrics and hands each room's parsed metrics to the consumer, timed by its page's response.
+     *
+     * @throws Exception if any error occurs
+     */
+    private void fetchMetricsPages(MetricsConsumer consumer) throws Exception {
+        processPaginatedResponse(ZOOM_ROOMS_METRICS_URL, roomMetricsPageSize, (roomsMetrics) -> {
+            long pageAt = System.currentTimeMillis();
+            if (!roomsMetrics.isNull() && roomsMetrics.has("zoom_rooms")) {
+                for (JsonNode metric : roomsMetrics.get("zoom_rooms")) {
+                    Map<String, String> metricsData = new HashMap<>();
+                    if (metric != null) {
+                        String roomId = metric.at("/id").asText();
+                        aggregatedDeviceProcessor.applyProperties(metricsData, metric, "ZoomRoomMetrics");
+
+                        String loadDate = metricsData.get("Metrics#LastStartTime");
+
+                        if (loadDate != null) {
+                            Instant loadDateParsed = Instant.parse(loadDate);
+                            Duration uptime = Duration.between(loadDateParsed, Instant.now());
+
+                            // Cant get seconds due to the language version
+                            metricsData.put(PropertyNameConstants.METRICS_DATA_DEVICE_UPTIME, normalizeUptime(uptime.toMinutes() * 60));
+                            metricsData.put(PropertyNameConstants.METRICS_DATA_DEVICE_UPTIME_MIN, String.valueOf(uptime.toMinutes()));
+                        }
+                        synchronized (dateFormat) {
+                            // a handshake may format next to a poll, and SimpleDateFormat is not thread-safe
+                            metricsData.put(PropertyNameConstants.METRICS_DATA_RETRIEVED_TIME, dateFormat.format(new Date(pageAt)));
+                        }
+                        consumer.accept(roomId, metricsData, pageAt);
+                    }
+                }
+            }
+        });
     }
 
     /**
@@ -2558,13 +3426,18 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
      * @param properties map to save data to
      * @throws Exception if a communication error occurs
      */
-    private void retrieveZoomRoomMetricsDetails(String roomId, Map<String, String> properties) throws Exception {
+    private Group retrieveZoomRoomMetricsDetails(String roomId, Map<String, String> properties) throws Exception {
+        if (!displayLiveMeetingDetails) {
+            logDebugMessage(String.format("Skipping collection of meeting details for room %s. showLiveMeetingDetails parameter is set to false", roomId));
+            cleanupStaleProperties(properties, PropertyNameConstants.LIVE_MEETING_GROUP);
+            return Group.SKIPPED;
+        }
         long currentTimestamp = System.currentTimeMillis();
         Long dataRetrievalTimestamp = validLiveMeetingsDataRetrievalPeriodTimestamps.get(roomId);
         if (dataRetrievalTimestamp != null && dataRetrievalTimestamp > currentTimestamp) {
             logDebugMessage(String.format("Meeting metrics retrieval is in cooldown. %s seconds left",
                     (dataRetrievalTimestamp - currentTimestamp) / 1000));
-            return;
+            return Group.STALE;
         }
         // Metrics retrieval timeout is used so this information is retrieve once per general metrics refresh period.
         // First full metrics payload is retrieved, then the details (if necessary), an only once. Next iteration
@@ -2579,11 +3452,7 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
             logDebugMessage(String.format("Skipping collection of meeting details for room %s. Remaining metrics rate limit: %s", roomId, metricsRateLimitRemaining));
             properties.put(PropertyNameConstants.LIVE_MEETING_GROUP_WARNING,
                     String.format("Daily request rate threshold of %s for the Meeting Dashboard API was reached.", liveMeetingDetailsDailyRequestRateThreshold));
-            return;
-        }
-        if (!displayLiveMeetingDetails) {
-            logDebugMessage(String.format("Skipping collection of meeting details for room %s. showLiveMeetingDetails parameter is set to false", roomId));
-            return;
+            return Group.SKIPPED;
         }
 
         try {
@@ -2591,6 +3460,7 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
             if (roomsMetrics != null && !roomsMetrics.isNull() && roomsMetrics.has("live_meeting")) {
                 aggregatedDeviceProcessor.applyProperties(properties, roomsMetrics, "ZoomRoomMeeting");
                 properties.put(PropertyNameConstants.LIVE_MEETING_DATA_RETRIEVED_TIME, dateFormat.format(new Date()));
+                return Group.FETCHED;
             }
             logDebugMessage("Retrieve ZoomRooms deeting details for room: " + roomId);
         } catch (CommandFailureException ex) {
@@ -2600,6 +3470,7 @@ public class ZoomRoomsAggregatorCommunicator extends RestCommunicator implements
                 throw ex;
             }
         }
+        return Group.SKIPPED;
     }
 
     /**
