@@ -19,6 +19,7 @@ import com.avispl.symphony.api.dal.cloud.WebhookReply;
 import com.avispl.symphony.api.dal.cloud.WebhookRequest;
 import com.avispl.symphony.dal.monitoring.zoom.ConnectionSettings;
 import com.avispl.symphony.dal.monitoring.zoom.InMemoryMapCacheRepository;
+import com.avispl.symphony.dal.monitoring.zoom.TestSettings;
 import com.avispl.symphony.dal.monitoring.zoom.state.CachedResponse;
 import com.avispl.symphony.dal.monitoring.zoom.state.InCallOverride;
 import com.avispl.symphony.dal.monitoring.zoom.state.ZoomAccountState;
@@ -29,32 +30,29 @@ import com.fasterxml.jackson.databind.ObjectMapper;
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
- * @since 1.2.10
+ * @since 0.1.0
  */
 class ZoomWebhookReceiverTest {
 
     private static final ObjectMapper JSON = new ObjectMapper();
 
     private final InMemoryMapCacheRepository cache = new InMemoryMapCacheRepository();
-    private final ConnectionSettings settings = new ConnectionSettings();
     private final String secret = UUID.randomUUID().toString();
+    private ConnectionSettings settings = TestSettings.of("webhookSecretToken", secret);
     private final String roomId = UUID.randomUUID().toString();
     private final String userId = UUID.randomUUID().toString();
     private ZoomAccountState state;
 
     @BeforeEach
     void setUp() throws Exception {
-        settings.setAccountId(UUID.randomUUID().toString());
-        settings.setLogin(UUID.randomUUID().toString());
-        settings.setWebhookSecretToken(secret);
-        state = new ZoomAccountState(cache, settings.getAccountId(), settings.getLogin());
+        state = new ZoomAccountState(cache);
         state.write(ZoomAccountState.ROOMS, new CachedResponse(1L, Long.MAX_VALUE,
                 JSON.readTree("[{\"room_id\":\"" + roomId + "\",\"id\":\"" + userId + "\"}]")));
     }
 
     @Test
     void receive_shouldRefuse_whenNoSecretIsConfigured() {
-        settings.setWebhookSecretToken(null);
+        settings = TestSettings.of();
 
         assertEquals(401, receiver().receive(signed(meeting("meeting.started", userId, "m1", System.currentTimeMillis()))).getStatus());
     }
@@ -149,12 +147,12 @@ class ZoomWebhookReceiverTest {
     void receive_shouldWriteOnlyItsOwnKeys() {
         receiver().receive(signed(participant("meeting.participant_joined", userId, "m1", System.currentTimeMillis())));
 
-        assertTrue(cache.entries().keySet().stream().allMatch(key -> key.endsWith(":" + ZoomAccountState.ROOMS)
-                || key.contains(":override:") || key.contains(":joined:")), cache.entries().keySet().toString());
+        assertTrue(cache.entries().keySet().stream().allMatch(key -> key.equals(ZoomAccountState.ROOMS)
+                || key.startsWith("override:") || key.startsWith("joined:")), cache.entries().keySet().toString());
     }
 
     private ZoomWebhookReceiver receiver() {
-        return new ZoomWebhookReceiver(settings, new ZoomAccountState(cache, settings.getAccountId(), settings.getLogin()));
+        return new ZoomWebhookReceiver(settings, new ZoomAccountState(cache));
     }
 
     private WebhookRequest signed(String body) {

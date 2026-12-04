@@ -4,7 +4,7 @@ package com.avispl.symphony.dal.monitoring.zoom.mapping;
 /**
  * PropertyNameConstants
  * <p>
- * Property names, JSON paths and error keys the adapter reports or reads.
+ * Property names and error keys the adapter reports or reads.
  *
  * @author Maksym.Rossiytsev
  * @since 1.0.0
@@ -64,43 +64,4 @@ public final class PropertyNameConstants {
     public static final String ERRORS_GROUP = "Errors#";
     /** Errors group key with the total number of errors, including the ones not displayed. */
     public static final String ERRORS_COUNT_KEY = "Count";
-
-    /** @since 1.2.0 */
-    public static final String DEVICE_SYSTEM_KEY = "System";
-    /** @since 1.2.0 */
-    public static final String DEVICE_APP_VERSION_KEY = "AppVersion";
-    /** @since 1.2.0 */
-    public static final String DEVICE_FIRMWARE_KEY = "Firmware";
-    /** @since 1.2.0 */
-    public static final String DEVICE_IP_ADDRESS_KEY = "IPAddress";
-    /** @since 1.2.0 */
-    public static final String DEVICE_DEVICE_TYPE_KEY = "DeviceType";
-    /** @since 1.2.0 */
-    public static final String ID_PATH = "/id";
-    /** @since 1.2.0 */
-    public static final String ROOM_NAME_PATH = "/room_name";
-    /** @since 1.2.0 */
-    public static final String HOSTNAME_PATH = "/device_hostname";
-    /** @since 1.2.0 */
-    public static final String SERIAL_NUMBER_PATH = "/serial_number";
-    /** @since 1.2.0 */
-    public static final String TYPE_PATH = "/device_type";
-    /** @since 1.2.0 */
-    public static final String MODEL_PATH = "/device_model";
-    /** @since 1.2.8 */
-    public static final String MANUFACTURER_PATH = "/device_manufacturer";
-    /** @since 1.2.0 */
-    public static final String STATUS_PATH = "/status";
-    /** @since 1.2.0 */
-    public static final String MAC_ADDRESS_PATH = "/device_mac_addresses";
-    /** @since 1.2.0 */
-    public static final String SYSTEM_PATH = "/device_system";
-    /** @since 1.2.0 */
-    public static final String APP_VERSION_PATH = "/app_version";
-    /** @since 1.2.0 */
-    public static final String FIRMWARE_PATH = "/device_firmware";
-    /** @since 1.2.0 */
-    public static final String IP_ADDRESS_PATH = "/ip_address";
-    /** @since 1.2.0 */
-    public static final String ROOM_DEVICE_NAME_PATTERN = "%s: %s";
 }

@@ -1,17 +1,15 @@
-/*
- * Copyright (c) 2026 AVI-SPL, Inc. All Rights Reserved.
- */
+/* Copyright (c) 2026 AVI-SPL Inc. All Rights Reserved. */
 package com.avispl.symphony.dal.monitoring.zoom.webhook;
 
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 /**
+ * ZoomWebhookEvent
+ * <p>
  * One Zoom webhook delivery, parsed.
  * <p>
  * Format as documented by Zoom (meeting.ended is the same, with the same {@code object} fields):
@@ -26,7 +24,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
  * hosted by a room's own user are attributed to that room.
  * <p>
  * Zoom Room events ({@code zoomroom.alert}, {@code zoomroom.delayed_alert}, {@code zoomroom.created}, {@code .updated}, {@code .deleted}) name
- * the room in {@code object.id}; an alert also carries {@code issue} and {@code alert_time}:
+ * the room in {@code object.id}:
  *
  * <pre>
  * {"event":"zoomroom.alert","event_ts":1626230691572,"payload":{"account_id":"...","object":{"id":"...","room_name":"Board Room",
@@ -36,8 +34,19 @@ import com.fasterxml.jackson.databind.ObjectMapper;
  * {@code endpoint.url_validation} (Zoom's URL challenge) is recognised; {@link ZoomWebhookReceiver} answers it in the reply to Zoom's POST.
  * <p>
  * Bodies are untrusted internet input: parsed as a plain JSON tree only (no type information, no binding to classes).
+ *
+ * @param type what the event is about
+ * @param rawType Zoom's {@code event} name
+ * @param hostId {@code object.host_id}: the meeting host's user id, or {@code null}
+ * @param objectId {@code object.id}: the meeting id of meeting events, the room's id (its room id or its user id) of zoomroom events
+ * @param participantUserId {@code object.participant}'s user id for participant events, or {@code null}
+ * @param occurredAt vendor event time, or {@code null} when absent / unparseable
+ * @param plainToken {@code payload.plainToken} of the URL challenge, empty for other events
+ * @author Symphony Dev Team
+ * @since 0.1.0
  */
-public final class ZoomWebhookEvent {
+public record ZoomWebhookEvent(Type type, String rawType, String hostId, String objectId, String participantUserId, Instant occurredAt,
+        String plainToken) {
 
     public enum Type {
         MEETING_STARTED, MEETING_ENDED, PARTICIPANT_JOINED, PARTICIPANT_LEFT, URL_VALIDATION,
@@ -46,36 +55,6 @@ public final class ZoomWebhookEvent {
     }
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
-
-    /** The alert issues that say the room went offline or came back, e.g. "Zoom room is offline". */
-    private static final Pattern ROOM_ONLINE_ISSUE = Pattern.compile("zoom room is (offline|online)\\.?", Pattern.CASE_INSENSITIVE);
-
-    private final Type type;
-    private final String rawType;
-    /** {@code object.host_id}: the meeting host's user id, or {@code null} */
-    private final String hostId;
-    /** {@code object.id}: the meeting id of meeting events, the room's id of zoomroom events */
-    private final String objectId;
-    /** {@code object.participant}'s user id for participant events, or {@code null} */
-    private final String participantUserId;
-    /** vendor event time, or {@code null} when absent / unparseable */
-    private final Instant occurredAt;
-    /** {@code object.issue} of an alert, or {@code null} */
-    private final String issue;
-    /** {@code object.alert_time} of an alert, or {@code null} when absent / unparseable */
-    private final Instant alertTime;
-
-    private ZoomWebhookEvent(Type type, String rawType, String hostId, String objectId, String participantUserId, Instant occurredAt, String issue,
-            Instant alertTime) {
-        this.type = type;
-        this.rawType = rawType;
-        this.hostId = hostId;
-        this.objectId = objectId;
-        this.participantUserId = participantUserId;
-        this.occurredAt = occurredAt;
-        this.issue = issue;
-        this.alertTime = alertTime;
-    }
 
     /**
      * @param body raw delivery body
@@ -107,25 +86,24 @@ public final class ZoomWebhookEvent {
         };
         JsonNode object = root.path("payload").path("object");
 
-        Instant occurredAt = epochMillis(root.get("event_ts"));
-        if (occurredAt == null) {
-            occurredAt = instant(text(object, type == Type.MEETING_ENDED ? "end_time" : "start_time"));
-        }
+        JsonNode eventTs = root.get("event_ts");
+        Instant occurredAt = eventTs != null && eventTs.isNumber() && eventTs.canConvertToLong() ? Instant.ofEpochMilli(eventTs.asLong())
+                : instant(text(object, type == Type.MEETING_ENDED ? "end_time" : "start_time"));
         JsonNode participant = object.path("participant");
         // shortcut: participant_user_id, else id, per Zoom's docs; confirm against a live event which one carries the room's user id
         String participantUserId = text(participant, "participant_user_id");
         if (participantUserId == null || participantUserId.isEmpty()) {
             participantUserId = text(participant, "id");
         }
-        JsonNode alertTime = object.get("alert_time");
-        Instant alertAt = alertTime != null && alertTime.isTextual() ? instant(alertTime.asText()) : epochMillis(alertTime);
-        return new ZoomWebhookEvent(type, rawType, text(object, "host_id"), text(object, "id"), participantUserId, occurredAt, text(object, "issue"),
-                alertAt);
+        return new ZoomWebhookEvent(type, rawType, text(object, "host_id"), text(object, "id"), participantUserId, occurredAt,
+                root.path("payload").path("plainToken").asText());
     }
 
-    /** A number of epoch millis as an instant, or {@code null}. */
-    private static Instant epochMillis(JsonNode node) {
-        return node != null && node.isNumber() && node.canConvertToLong() ? Instant.ofEpochMilli(node.asLong()) : null;
+    /**
+     * The meeting's id: {@code object.id} of a meeting event.
+     */
+    public String meetingId() {
+        return objectId;
     }
 
     private static String text(JsonNode node, String field) {
@@ -142,56 +120,5 @@ public final class ZoomWebhookEvent {
         } catch (DateTimeParseException e) {
             return null;
         }
-    }
-
-    public Type getType() {
-        return type;
-    }
-
-    public String getRawType() {
-        return rawType;
-    }
-
-    public String getHostId() {
-        return hostId;
-    }
-
-    public String getMeetingId() {
-        return objectId;
-    }
-
-    /**
-     * Retrieves {@code objectId}: {@code object.id}, the room's id (its room id or its user id) for zoomroom events.
-     */
-    public String getObjectId() {
-        return objectId;
-    }
-
-    public String getIssue() {
-        return issue;
-    }
-
-    public Instant getAlertTime() {
-        return alertTime;
-    }
-
-    /**
-     * What an alert's issue says about the room: {@code false} for "Zoom room is offline", {@code true} for "Zoom room is online" (any case,
-     * optional trailing period), {@code null} for any other issue.
-     */
-    public Boolean getRoomOnline() {
-        if (issue == null) {
-            return null;
-        }
-        Matcher matcher = ROOM_ONLINE_ISSUE.matcher(issue.trim());
-        return matcher.matches() ? "online".equalsIgnoreCase(matcher.group(1)) : null;
-    }
-
-    public String getParticipantUserId() {
-        return participantUserId;
-    }
-
-    public Instant getOccurredAt() {
-        return occurredAt;
     }
 }

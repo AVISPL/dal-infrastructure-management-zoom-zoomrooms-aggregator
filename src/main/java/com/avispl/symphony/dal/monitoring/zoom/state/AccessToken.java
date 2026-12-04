@@ -11,7 +11,7 @@ package com.avispl.symphony.dal.monitoring.zoom.state;
  * @param expiresAt epoch millis it expires
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
- * @since 1.2.10
+ * @since 0.1.0
  */
 public record AccessToken(String value, long issuedAt, long expiresAt) {
 

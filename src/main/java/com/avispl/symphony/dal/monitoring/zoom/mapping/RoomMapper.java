@@ -29,16 +29,10 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
- * @since 1.2.10
+ * @since 0.1.0
  */
 public final class RoomMapper {
 
-    /** Property group names of {@code excludePropertyGroups}. */
-    public static final String USER_DETAILS_GROUP = "RoomUserDetails";
-    public static final String ROOM_DEVICES_GROUP = "RoomDevices";
-    public static final String CONTROL_SETTINGS_GROUP = "RoomControlSettings";
-
-    private static final String IN_MEETING = "InMeeting";
     private static final String OFFLINE_UPTIME = "ZR Offline";
 
     private final ConnectionSettings settings;
@@ -57,7 +51,17 @@ public final class RoomMapper {
             ZoomMapping.processor().applyProperties(metrics, data.metric, "ZoomRoomMetrics");
             status = metrics.getOrDefault(PropertyNameConstants.METRICS_ROOM_STATUS, status);
         }
-        return IN_MEETING.equals(status);
+        return DeviceStatus.isInCall(status);
+    }
+
+    /**
+     * Whether the cache holds every response the room needs: the metrics (when on) and each of its enabled groups.
+     */
+    public boolean complete(RoomData data) {
+        return (!settings.isIncludeRoomsMetrics() || data.metricsAt != null)
+                && (!settings.collectsUserDetails() || data.user != null)
+                && (!settings.collectsRoomDevices() || data.devices != null)
+                && (!settings.collectsRoomSettings() || data.settings != null);
     }
 
     /**
@@ -70,20 +74,20 @@ public final class RoomMapper {
         List<AdvancedControllableProperty> controls = new ArrayList<>();
 
         applyMetrics(data, properties, times);
-        boolean inMeeting = IN_MEETING.equals(properties.get(PropertyNameConstants.METRICS_ROOM_STATUS));
+        boolean inMeeting = DeviceStatus.isInCall(properties.get(PropertyNameConstants.METRICS_ROOM_STATUS));
         applyInCall(data, room, properties, times);
         if (inMeeting) {
             applyLiveMeeting(data, properties, times);
         }
-        if (settings.includes(USER_DETAILS_GROUP) && data.user != null && data.user.body() != null) {
+        if (settings.collectsUserDetails() && data.user != null && data.user.body() != null) {
             Map<String, String> user = new HashMap<>();
-            ZoomMapping.processor().applyProperties(user, data.user.body(), USER_DETAILS_GROUP);
+            ZoomMapping.processor().applyProperties(user, data.user.body(), "RoomUserDetails");
             put(properties, times, user, data.user.at());
         }
-        if (settings.includes(ROOM_DEVICES_GROUP) && data.devices != null) {
+        if (settings.showsRoomDevicesGroup() && data.devices != null) {
             applyRoomDevicesGroup(data.devices, room, properties, times);
         }
-        if (settings.isDisplayRoomSettings() && settings.includes(CONTROL_SETTINGS_GROUP) && data.settings != null) {
+        if (settings.collectsRoomSettings() && data.settings != null) {
             applySettings(data.settings, properties, controls, times);
         }
         if (Boolean.FALSE.equals(room.getDeviceOnline())) {
@@ -161,8 +165,7 @@ public final class RoomMapper {
         if (!settings.isDisplayLiveMeetingDetails()) {
             return;
         }
-        Integer remaining = data.metricsLimit == null ? null : data.metricsLimit.remaining();
-        if (remaining == null || remaining < settings.getLiveMeetingDetailsDailyRequestRateThreshold()) {
+        if (data.metricsLimit == null || !data.metricsLimit.leaves(settings.getLiveMeetingDetailsDailyRequestRateThreshold())) {
             properties.put(PropertyNameConstants.LIVE_MEETING_GROUP_WARNING, String.format("Daily request rate threshold of %s for the Meeting "
                     + "Dashboard API was reached.", settings.getLiveMeetingDetailsDailyRequestRateThreshold()));
             return;
@@ -260,15 +263,7 @@ public final class RoomMapper {
                 settingControls.add(control);
             }
         }
-        settingControls.removeIf(control -> {
-            String value = String.valueOf(control.getValue());
-            if (control.getValue() == null || value.isEmpty()) {
-                values.remove(control.getName());
-                return true;
-            }
-            values.put(control.getName(), value);
-            return false;
-        });
+        ZoomMapping.dropUnsetControls(settingControls, values);
         put(properties, times, values, response.at());
         controls.addAll(settingControls);
     }

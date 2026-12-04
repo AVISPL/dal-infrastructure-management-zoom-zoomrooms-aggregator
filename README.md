@@ -26,46 +26,13 @@ Required scopes are:
 - zoom_rooms:read:list_rooms:admin -> View Zoom Rooms
 Some scopes can be ommitted, if the functionality is not being used by the aggregator (check the Configuration session for more details)
 
-## Zoom Rooms Device Configuration and Provisioning
-Once Server-to-Server OAuth application is created, use accountId, clientId and clientSecret for the Symphony device configuration. 
-Zoom device model is associated with Zoom Rooms Aggregator on a catalog level:
+## Zoom Rooms Connection Configuration
+The adapter is hosted by the Symphony cloud monitoring service. Once the Server-to-Server OAuth application is created, add a Zoom Rooms connection there and fill in its form:
+the account ID, client ID, client secret and the webhook secret token of the application.
 
-| Type | Category | Manufacturer | Model | 
-|---|---|---|---|
-| Infrastructure | Management | Zoom | Zoom |
+The form is described by the adapter itself, so it is always current: every setting, its default, its bounds and its hint come from `ConnectionSettings.descriptors()`,
+the setup steps shown with the form from `META-INF/symphony-dal/cloud-adapters/zoom.yml`. A setting left empty keeps its default; a number below its lower bound is raised to it.
 
-The aggregated (Zoom Room devices) will be available as aggregated devices with different models. 
-Devices that have Zoom Rooms Aggregator device of Zoom model as Monitoring Proxy - are devices monitored by Zoom Rooms aggregator.
- 
-Once Zoom device is created with Monitoring Service -> Advanced Monitoring, http(s) management protocol must be selected.
-Username: clientId
-Password: clientSecret
-Local Port: 443 or alternative, if re-routed with proxies
-accountId Adapter Property must be set to the accountId value from Server-to-Server OAuth application.
-
-When the device is configured, saved and set active, Zoom Rooms Aggregator will start communicating with the Zoom Rooms API to retrieve data about registered devices, based on the provided configuration. 
-By default, the unprovisioned devices will appear on Aggregated Devices -> Unprovisioned Devices tab. 
-Devices and available devices data can be tuned by adapter configuration properties 
-
-| Property                                    | Description                                                                                                                                                                                                                                                   | Value                                                                        |
-| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| deviceMetaDataRetrievalTimeout              | Timeout that defines the frequency of retrieving the general Zoom Rooms metadata                                                                                                                                                                              | 30000 by default, milliseconds                                               |
-| roomDevicesRetrievalTimeout                 | Timeout that defines the frequency of retrieving the Zoom Rooms devices details                                                                                                                                                                               | 30000 by default, milliseconds                                               |
-| roomSettingsRetrievalTimeout                | Timeout that defines the frequency of retrieving the Zoom Rooms settings                                                                                                                                                                                      | 30000 by default, milliseconds                                               |
-| roomUserDetailsRetrievalTimeout             | Timeout that defines the frequency of retrieving the Zoom Rooms user details                                                                                                                                                                                  | 30000 by default, milliseconds                                               |
-| metricsRetrievalTimeout                     | Timeout that defines the frequency of retrieving the Zoom Rooms metrics                                                                                                                                                                                       | 30000 by default, milliseconds                                               |
-| liveMeetingDetailsRetrievalTimeout          | Timeout that defines the frequency of retrieving the Live Meeting details per Zoom Room instance. Ignored if displayLiveMeetingDetails property is set to false                                                                                               | 30000 by default, milliseconds                                               |
-| liveMeetingDetailsDailyRequestRateThreshold | Zoom Dashboard API has daily limit, above which it is not possible to address it. This setting specifies the minimal number of requests left, below which live meeting details won't be provided in order to save request pool for Room Status data retrieval | 5000 by default                                                              |
-| displayLiveMeetingDetails                   | Whether or not to display Zoom Rooms' live meeting details                                                                                                                                                                                                    | false by default                                                             |
-| displayAccountSettings                      | Whether or not to display Account Settings controls on Aggregator level                                                                                                                                                                                       | true by default                                                              |
-| displayRoomSettings                         | Whether or not to display Room Settings controls on Device level                                                                                                                                                                                              | true by default                                                              |
-| zoomRoomLocations                           | CSV line of Locations (State, City, etc), to filter the Zoom Rooms by. Spaces around entries are trimmed, a location name must match in full ("Building A")                                                                                                    | Blank by default                                                             |
-| zoomRoomTypes                               | CSV line of Zoom Room types, to filter the Zoom Rooms by. Spaces around entries are trimmed                                                                                                                                                                   | Blank by default                                                             |
-| accountId                                   | accountId for OAuth authentication                                                                                                                                                                                                                            |                                                                              |
-| maxErrorLength                              | Maximum length of the errors listed in the Errors group in Zoom Rooms aggregator properties                                                                                                                                                                   | 300 by default                                                               |
-| maxErrorCount                               | Maximum number of errors listed in the Errors group in Zoom Rooms aggregator properties. Errors#Count shows the total number of errors, including the ones not listed                                                                                          | 10 by default                                                                |
-| zoomOAuthHostname                           | Hostname to use for OAuth access token generation                                                                                                                                                                                                             | zoom.us by default. Should be provided without the protocol, port or slashes |
-| includeRoomDevices                          | Include zoom room devices and report them as individual devices provisioned in symphony                                                                                                                                                                       | Boolean, false by default                                                    |
 Note: When mentioned request thresholds are reached - this section of the API is not requested anymore. 
 When the Dashboard (metrics) API answers 429, the metrics are not retried at once: the cached metrics are kept, and the metrics are requested again on the next refresh, or, for the daily limit, after the Retry-After time (the next 00:00 GMT when Zoom does not send it).
 
@@ -73,7 +40,7 @@ For detailed information on aggregator and its configuration, please refer to ou
 
 ## Available Monitored Data
 Zoom Rooms Aggregator monitored data consists of 2 parts: Aggregator extended properties and Device extended properties. 
-Aggregator properties is mostly service information - Adapter Metadata (AdapterBuildDate, AdapterUptime, AdapterVersion, LastMonitoringCycleDuration, MonitoredDevicesTotal, MonitoringCycleInterval), 
+Aggregator properties is mostly service information - Adapter Metadata (AdapterBuildDate, AdapterVersion, LastMonitoringCycleDuration, MonitoredDevicesTotal, MonitoringCycleInterval), 
 but also includes AccountAlertSettings and AccountMeetingSettings sections to adjust ZR settings in.
 
 Aggregated Devices (including Zoom Rooms and Zoom Room Devices, includeRoomDevices property is enabled) provide the following monitoring and control capabilities: 

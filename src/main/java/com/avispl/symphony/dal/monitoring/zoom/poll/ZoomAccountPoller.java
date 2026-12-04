@@ -12,10 +12,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
+import java.util.function.Consumer;
 
 import javax.security.auth.login.FailedLoginException;
 
@@ -36,7 +33,6 @@ import com.avispl.symphony.dal.monitoring.zoom.state.InCallOverride;
 import com.avispl.symphony.dal.monitoring.zoom.state.MetricsLimit;
 import com.avispl.symphony.dal.monitoring.zoom.state.ZoomAccountState;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
@@ -52,7 +48,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
- * @since 1.2.10
+ * @since 0.1.0
  */
 public class ZoomAccountPoller {
 
@@ -61,11 +57,6 @@ public class ZoomAccountPoller {
 
     /** Error key of a failure the poll did not expect. */
     public static final String POLL_ERROR_KEY = "PollError";
-
-    static final String USER = "user";
-    static final String DEVICES = "devices";
-    static final String SETTINGS = "settings";
-    static final String LIVE = "live";
 
     private final ConnectionSettings settings;
     private final ZoomApi api;
@@ -129,24 +120,8 @@ public class ZoomAccountPoller {
      * The rooms list, requested when due: filtered by the location names (matched whole) and the room types.
      */
     private CachedResponse refreshRooms(Map<String, String> errors) throws Exception {
-        CachedResponse cached = state.read(ZoomAccountState.ROOMS, CachedResponse.class);
-        long now = System.currentTimeMillis();
-        if (cached != null && !cached.isDue(now)) {
-            return cached;
-        }
-        try {
-            ArrayNode rooms = JsonNodeFactory.instance.arrayNode();
-            RoomsQuery.list(settings, api).forEach(rooms::add);
-            long at = System.currentTimeMillis();
-            CachedResponse fresh = new CachedResponse(at, at + settings.getDeviceMetaDataRetrievalTimeout(), rooms);
-            state.write(ZoomAccountState.ROOMS, fresh);
-            return fresh;
-        } catch (FailedLoginException | ResourceNotReachableException e) {
-            throw e;
-        } catch (Exception e) {
-            errors.put(PropertyNameConstants.ROOMS_LIST_RETRIEVAL_ERROR_KEY, settings.limitError(e.getMessage()));
-            return cached;
-        }
+        return refresh(ZoomAccountState.ROOMS, settings.getDeviceMetaDataRetrievalTimeout(), () -> RoomsQuery.list(settings, api),
+                e -> errors.put(PropertyNameConstants.ROOMS_LIST_RETRIEVAL_ERROR_KEY, settings.limitError(e.getMessage())));
     }
 
     /**
@@ -156,29 +131,17 @@ public class ZoomAccountPoller {
         if (!settings.isIncludeRoomsMetrics()) {
             return null;
         }
-        CachedResponse cached = state.read(ZoomAccountState.METRICS, CachedResponse.class);
         MetricsLimit limit = state.read(ZoomAccountState.METRICS_LIMIT, MetricsLimit.class);
-        long now = System.currentTimeMillis();
-        if (cached != null && !cached.isDue(now) || limit != null && limit.isBlocked(now)) {
-            return cached;
+        if (limit != null && limit.isBlocked(System.currentTimeMillis())) {
+            return state.read(ZoomAccountState.METRICS, CachedResponse.class);
         }
         try {
-            ArrayNode metrics = JsonNodeFactory.instance.arrayNode();
-            api.getAll("metrics/zoomrooms?page_size=" + settings.getRoomMetricsPageSize(), "zoom_rooms").forEach(metrics::add);
-            long at = System.currentTimeMillis();
-            CachedResponse fresh = new CachedResponse(at, at + settings.getMetricsRetrievalTimeout(), metrics);
-            state.write(ZoomAccountState.METRICS, fresh);
-            return fresh;
-        } catch (FailedLoginException | ResourceNotReachableException e) {
-            throw e;
-        } catch (CommandFailureException e) {
-            if (e.getStatusCode() != 429) {
-                errors.put(PropertyNameConstants.ROOMS_METRICS_RETRIEVAL_ERROR_KEY, settings.limitError(e.getMessage()));
-            }
-            return cached;
-        } catch (Exception e) {
-            errors.put(PropertyNameConstants.ROOMS_METRICS_RETRIEVAL_ERROR_KEY, settings.limitError(e.getMessage()));
-            return cached;
+            return refresh(ZoomAccountState.METRICS, settings.getMetricsRetrievalTimeout(),
+                    () -> api.getAll("metrics/zoomrooms?page_size=" + settings.getRoomMetricsPageSize(), "zoom_rooms"), e -> {
+                        if (!(e instanceof CommandFailureException failure) || failure.getStatusCode() != 429) {
+                            errors.put(PropertyNameConstants.ROOMS_METRICS_RETRIEVAL_ERROR_KEY, settings.limitError(e.getMessage()));
+                        }
+                    });
         } finally {
             MetricsLimit told = api.metricsLimit();
             if (told != null) {
@@ -197,20 +160,9 @@ public class ZoomAccountPoller {
         Map<String, CachedResponse> responses = new HashMap<>();
         List<String> failures = new ArrayList<>();
         for (String type : List.of("meeting", "alert")) {
-            String key = ZoomAccountState.account(type);
-            CachedResponse response = state.read(key, CachedResponse.class);
-            if (response == null || response.isDue(System.currentTimeMillis())) {
-                try {
-                    JsonNode body = api.get("rooms/account_settings?setting_type=" + type);
-                    long at = System.currentTimeMillis();
-                    response = new CachedResponse(at, at + settings.getDeviceMetaDataRetrievalTimeout(), body);
-                    state.write(key, response);
-                } catch (FailedLoginException | ResourceNotReachableException e) {
-                    throw e;
-                } catch (Exception e) {
-                    failures.add(type + ": " + settings.limitError(e.getMessage()));
-                }
-            }
+            CachedResponse response = refresh(ZoomAccountState.account(type), settings.getDeviceMetaDataRetrievalTimeout(),
+                    () -> api.get("rooms/account_settings?setting_type=" + type),
+                    e -> failures.add(type + ": " + settings.limitError(e.getMessage())));
             if (response != null) {
                 responses.put(type, response);
             }
@@ -246,46 +198,27 @@ public class ZoomAccountPoller {
      * Requests the due groups of every scoped room, in parallel; a refused login or an unreachable API stops them all.
      */
     private void refreshRoomGroups(Map<String, RoomData> rooms, Map<String, String> errors) throws Exception {
-        if (rooms.isEmpty()) {
-            return;
-        }
-        ExecutorService pool = Executors.newFixedThreadPool(Math.min(settings.getExecutorServiceThreadCount(), rooms.size()));
-        try {
-            List<Future<?>> tasks = new ArrayList<>();
-            rooms.forEach((roomId, data) -> tasks.add(pool.submit(() -> {
-                refreshRoomGroups(roomId, data, errors);
-                return null;
-            })));
-            for (Future<?> task : tasks) {
-                try {
-                    task.get();
-                } catch (ExecutionException e) {
-                    if (e.getCause() instanceof Exception cause) {
-                        throw cause;
-                    }
-                    throw new IllegalStateException(e.getCause());
-                }
-            }
-        } finally {
-            pool.shutdownNow();
-        }
+        List<Callable<Void>> tasks = new ArrayList<>();
+        rooms.forEach((roomId, data) -> tasks.add(() -> {
+            refreshRoomGroups(roomId, data, errors);
+            return null;
+        }));
+        Parallel.run(settings.getExecutorServiceThreadCount(), tasks);
     }
 
     private void refreshRoomGroups(String roomId, RoomData data, Map<String, String> errors) throws Exception {
         List<String> failures = new ArrayList<>();
-        String userId = data.roomJson().path("id").asText();
-        if (settings.includes(RoomMapper.USER_DETAILS_GROUP)) {
-            data.user(refresh(roomId, USER, settings.getRoomUserDetailsRetrievalTimeout(), failures, () -> api.get("users/" + userId)));
+        String userId = data.room().path("id").asText();
+        if (settings.collectsUserDetails()) {
+            data.user(refreshGroup(roomId, ZoomAccountState.USER, settings.getRoomUserDetailsRetrievalTimeout(), failures,
+                    () -> api.get("users/" + userId)));
         }
-        if (settings.includes(RoomMapper.ROOM_DEVICES_GROUP) || settings.isIncludeRoomDevices()) {
-            data.devices(refresh(roomId, DEVICES, settings.getRoomDevicesRetrievalTimeout(), failures, () -> {
-                ArrayNode devices = JsonNodeFactory.instance.arrayNode();
-                api.getAll("rooms/" + roomId + "/devices?page_size=" + settings.getRoomRequestPageSize(), "devices").forEach(devices::add);
-                return devices;
-            }));
+        if (settings.collectsRoomDevices()) {
+            data.devices(refreshGroup(roomId, ZoomAccountState.DEVICES, settings.getRoomDevicesRetrievalTimeout(), failures,
+                    () -> RoomsQuery.devices(settings, api, roomId)));
         }
-        if (settings.isDisplayRoomSettings() && settings.includes(RoomMapper.CONTROL_SETTINGS_GROUP)) {
-            data.settings(refresh(roomId, SETTINGS, settings.getRoomSettingsRetrievalTimeout(), failures, () -> {
+        if (settings.collectsRoomSettings()) {
+            data.settings(refreshGroup(roomId, ZoomAccountState.SETTINGS, settings.getRoomSettingsRetrievalTimeout(), failures, () -> {
                 ObjectNode body = JsonNodeFactory.instance.objectNode();
                 body.set("meeting", api.get("rooms/" + roomId + "/settings?setting_type=meeting"));
                 body.set("alert", api.get("rooms/" + roomId + "/settings?setting_type=alert"));
@@ -293,7 +226,7 @@ public class ZoomAccountPoller {
             }));
         }
         if (settings.isDisplayLiveMeetingDetails() && mapper.inMeeting(data) && liveMeetingAllowed(data.metricsLimit())) {
-            data.live(refresh(roomId, LIVE, settings.getLiveMeetingDetailsRetrievalTimeout(), failures, () -> {
+            data.live(refreshGroup(roomId, ZoomAccountState.LIVE, settings.getLiveMeetingDetailsRetrievalTimeout(), failures, () -> {
                 try {
                     return api.get("metrics/zoomrooms/" + roomId);
                 } catch (CommandFailureException e) {
@@ -311,15 +244,22 @@ public class ZoomAccountPoller {
     }
 
     private boolean liveMeetingAllowed(MetricsLimit limit) {
-        return limit != null && limit.remaining() != null && limit.remaining() >= settings.getLiveMeetingDetailsDailyRequestRateThreshold()
+        return limit != null && limit.leaves(settings.getLiveMeetingDetailsDailyRequestRateThreshold())
                 && !limit.isBlocked(System.currentTimeMillis());
     }
 
+    private CachedResponse refreshGroup(String roomId, String group, long cooldown, List<String> failures, Callable<JsonNode> request)
+            throws Exception {
+        return refresh(ZoomAccountState.room(roomId, group), cooldown, request,
+                e -> failures.add(group + ": " + settings.limitError(e.getMessage())));
+    }
+
     /**
-     * The room's group from the cache, requested first when due; a failure keeps the cached one and adds to {@code failures}.
+     * The response under {@code key}, requested first when due. A failure keeps the cached one and goes to {@code onFailure}; a refused
+     * login, an unreachable API and an interrupt stop the poll.
      */
-    private CachedResponse refresh(String roomId, String group, long cooldown, List<String> failures, Callable<JsonNode> request) throws Exception {
-        String key = ZoomAccountState.room(roomId, group);
+    private CachedResponse refresh(String key, long cooldown, Callable<? extends JsonNode> request, Consumer<Exception> onFailure)
+            throws Exception {
         CachedResponse cached = state.read(key, CachedResponse.class);
         if (cached != null && !cached.isDue(System.currentTimeMillis())) {
             return cached;
@@ -333,7 +273,7 @@ public class ZoomAccountPoller {
         } catch (FailedLoginException | ResourceNotReachableException | InterruptedException e) {
             throw e;
         } catch (Exception e) {
-            failures.add(group + ": " + settings.limitError(e.getMessage()));
+            onFailure.accept(e);
             return cached;
         }
     }
@@ -342,7 +282,7 @@ public class ZoomAccountPoller {
             Set<String> listed) {
         List<MappedDevice> mapped = mapper.map(data);
         mapped.stream().skip(1).forEach(device -> listed.add(device.device().getDeviceId()));
-        if (!complete(data)) {
+        if (!mapper.complete(data)) {
             return;
         }
         for (MappedDevice device : mapped) {
@@ -352,15 +292,5 @@ public class ZoomAccountPoller {
                 observedAt.put(deviceId, device.times());
             }
         }
-    }
-
-    /**
-     * Whether the cache holds every response the room needs.
-     */
-    private boolean complete(RoomData data) {
-        return (!settings.isIncludeRoomsMetrics() || data.metricsAt() != null)
-                && (!settings.includes(RoomMapper.USER_DETAILS_GROUP) || data.userResponse() != null)
-                && (!settings.includes(RoomMapper.ROOM_DEVICES_GROUP) && !settings.isIncludeRoomDevices() || data.devicesResponse() != null)
-                && (!settings.isDisplayRoomSettings() || !settings.includes(RoomMapper.CONTROL_SETTINGS_GROUP) || data.settingsResponse() != null);
     }
 }

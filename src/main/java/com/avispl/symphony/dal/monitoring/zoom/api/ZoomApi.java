@@ -1,10 +1,9 @@
 /* Copyright (c) 2026 AVI-SPL Inc. All Rights Reserved. */
 package com.avispl.symphony.dal.monitoring.zoom.api;
 
-import java.util.List;
-
 import com.avispl.symphony.dal.monitoring.zoom.state.MetricsLimit;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 
 /**
  * ZoomApi
@@ -16,7 +15,7 @@ import com.fasterxml.jackson.databind.JsonNode;
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
- * @since 1.2.10
+ * @since 0.1.0
  */
 public interface ZoomApi {
 
@@ -28,7 +27,7 @@ public interface ZoomApi {
     /**
      * Every page of a paginated GET ({@code next_page_token}), the items of {@code itemsField} of each page in order.
      */
-    List<JsonNode> getAll(String path, String itemsField) throws Exception;
+    ArrayNode getAll(String path, String itemsField) throws Exception;
 
     /**
      * One PATCH with a JSON body.

@@ -15,6 +15,7 @@ import org.junit.jupiter.api.Test;
 import com.avispl.symphony.api.dal.dto.monitor.EndpointStatistics;
 import com.avispl.symphony.api.dal.dto.monitor.aggregator.AggregatedDevice;
 import com.avispl.symphony.dal.monitoring.zoom.ConnectionSettings;
+import com.avispl.symphony.dal.monitoring.zoom.TestSettings;
 import com.avispl.symphony.dal.monitoring.zoom.state.CachedResponse;
 import com.avispl.symphony.dal.monitoring.zoom.state.InCallOverride;
 import com.avispl.symphony.dal.monitoring.zoom.state.MetricsLimit;
@@ -26,13 +27,13 @@ import com.fasterxml.jackson.databind.ObjectMapper;
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
- * @since 1.2.10
+ * @since 0.1.0
  */
 class RoomMapperTest {
 
     private static final ObjectMapper JSON = new ObjectMapper();
 
-    private final ConnectionSettings settings = new ConnectionSettings();
+    private ConnectionSettings settings = TestSettings.of();
     private final String roomId = UUID.randomUUID().toString();
     private final String userId = UUID.randomUUID().toString();
 
@@ -79,7 +80,7 @@ class RoomMapperTest {
 
     @Test
     void map_shouldReportNoInCall_whenMetricsAreOffAndNoWebhookTold() throws Exception {
-        settings.setIncludeRoomsMetrics(false);
+        settings = TestSettings.of("includeRoomsMetrics", "false");
 
         AggregatedDevice room = new RoomMapper(settings).map(new RoomData(room("InMeeting"), 1_000L)).get(0).device();
 
@@ -96,8 +97,7 @@ class RoomMapperTest {
 
     @Test
     void map_shouldCountTheRoomDevicesAndListThem_whenRoomDevicesAreIncluded() throws Exception {
-        settings.setIncludeRoomDevices(true);
-        settings.setIncludeRoomDevicesInCalls(true);
+        settings = TestSettings.of("includeRoomDevices", "true", "includeRoomDevicesInCalls", "true");
         long devicesAt = 3_000L;
         JsonNode devices = JSON.readTree("[{\"id\":\"d1\",\"room_name\":\"R\",\"device_hostname\":\"pc\",\"device_type\":\"Zoom Rooms Computer\","
                 + "\"app_version\":\"5.1\",\"device_system\":\"Win 10\",\"status\":\"Online\",\"device_mac_addresses\":[\"aabbccddeeff\"]},"
@@ -124,7 +124,7 @@ class RoomMapperTest {
 
     @Test
     void map_shouldOfferTheRoomSettingsAsControls_andDropControlsZoomDidNotReturn() throws Exception {
-        settings.setDisplayRoomSettings(true);
+        settings = TestSettings.of("displayRoomSettings", "true");
         JsonNode body = JSON.readTree("{\"meeting\":{\"zoom_rooms\":{\"upcoming_meeting_alert\":true}},"
                 + "\"alert\":{\"notification\":{\"battery_percentage\":20}}}");
         RoomData data = new RoomData(room("Available"), 1_000L).settings(new CachedResponse(4_000L, 5_000L, body));
@@ -140,9 +140,9 @@ class RoomMapperTest {
 
     @Test
     void map_shouldWarnInsteadOfLiveMeetingDetails_whenTheMetricsBudgetIsBelowTheThreshold() throws Exception {
-        settings.setDisplayLiveMeetingDetails(true);
+        settings = TestSettings.of("displayLiveMeetingDetails", "true");
         RoomData data = new RoomData(room("InMeeting"), 1_000L).metric(metric("In Meeting", null), 2_000L)
-                .metricsLimit(new MetricsLimit(settings.getLiveMeetingDetailsDailyRequestRateThreshold() - 1, 0L));
+                .metricsLimit(new MetricsLimit((int) settings.getLiveMeetingDetailsDailyRequestRateThreshold() - 1, 0L));
 
         Map<String, String> properties = new RoomMapper(settings).map(data).get(0).device().getProperties();
 

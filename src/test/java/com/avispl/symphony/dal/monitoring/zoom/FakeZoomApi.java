@@ -1,7 +1,6 @@
 /* Copyright (c) 2026 AVI-SPL Inc. All Rights Reserved. */
 package com.avispl.symphony.dal.monitoring.zoom;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -11,6 +10,7 @@ import com.avispl.symphony.dal.monitoring.zoom.api.ZoomApi;
 import com.avispl.symphony.dal.monitoring.zoom.state.MetricsLimit;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 
 /**
  * FakeZoomApi
@@ -20,7 +20,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
- * @since 1.2.10
+ * @since 0.1.0
  */
 public class FakeZoomApi implements ZoomApi {
 
@@ -91,8 +91,8 @@ public class FakeZoomApi implements ZoomApi {
     }
 
     @Override
-    public List<JsonNode> getAll(String path, String itemsField) throws Exception {
-        List<JsonNode> items = new ArrayList<>();
+    public ArrayNode getAll(String path, String itemsField) throws Exception {
+        ArrayNode items = JSON.createArrayNode();
         JsonNode page = get(path);
         if (page != null) {
             page.path(itemsField).forEach(items::add);

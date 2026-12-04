@@ -106,17 +106,35 @@ public enum ZoomRoomsSetting {
     /** Property for zoom_room_display_disconnected meeting setting */
     ZoomRoomDisplayDisconnected("alert:notification:zoom_room_display_disconnected");
 
-    private final String name;
+    private final String settingType;
+    private final String parentNode;
+    private final String settingName;
 
-    ZoomRoomsSetting(String name) {
-        this.name = name;
+    ZoomRoomsSetting(String path) {
+        String[] parts = path.split(":");
+        this.settingType = parts[0];
+        this.parentNode = parts[1];
+        this.settingName = parts[2];
     }
 
     /**
-     * Zoom's {@code settingType:parentNode:settingName}.
+     * The {@code setting_type} query parameter.
      */
-    @Override
-    public String toString() {
-        return name;
+    public String settingType() {
+        return settingType;
+    }
+
+    /**
+     * The object of the PATCH body that holds the setting.
+     */
+    public String parentNode() {
+        return parentNode;
+    }
+
+    /**
+     * The setting's field.
+     */
+    public String settingName() {
+        return settingName;
     }
 }

@@ -4,23 +4,24 @@ package com.avispl.symphony.dal.monitoring.zoom.state;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 
 import com.avispl.symphony.cache.api.repository.MapCacheRepository;
-import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JavaType;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 /**
  * ZoomAccountState
  * <p>
- * Everything the adapter keeps between calls for one Zoom account, in the host's cache: keys prefixed by account and OAuth app, values as
- * JSON, every entry living five cycles. One writer per key: {@code receive} writes {@link #override(String)} and {@link #joined(String)}
- * keys, the poll writes the rest.
+ * Everything the adapter keeps between calls for one Zoom account, in the connection's account cache: values as JSON, every entry
+ * living five cycles. One writer per key: {@code receive} writes {@link #override(String)} and {@link #joined(String)} keys, the poll
+ * writes the rest.
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
- * @since 1.2.10
+ * @since 0.1.0
  */
 public class ZoomAccountState {
 
@@ -38,20 +39,22 @@ public class ZoomAccountState {
     public static final String ERRORS = "errors";
     public static final String CYCLE_DURATION = "cycle-duration";
 
+    /** The groups of {@link #room(String, String)}: the responses kept per room. */
+    public static final String USER = "user";
+    public static final String DEVICES = "devices";
+    public static final String SETTINGS = "settings";
+    public static final String LIVE = "live";
+
     private static final ObjectMapper JSON = new ObjectMapper();
-    private static final TypeReference<Map<String, String>> STRING_MAP = new TypeReference<>() {
-    };
 
     private final MapCacheRepository<String, String> cache;
-    private final String prefix;
     private Duration cycle;
 
     /**
-     * @param cache the host's cache, shared by every account
+     * @param cache the connection's account cache; the host keeps it apart from every other connection's
      */
-    public ZoomAccountState(MapCacheRepository<String, String> cache, String accountId, String clientId) {
+    public ZoomAccountState(MapCacheRepository<String, String> cache) {
         this.cache = Objects.requireNonNull(cache, "cache");
-        this.prefix = "zoom:" + accountId + ":" + clientId + ":";
     }
 
     /**
@@ -105,7 +108,18 @@ public class ZoomAccountState {
      * The value under {@code key}, {@code null} when there is none (never written, or expired).
      */
     public <T> T read(String key, Class<T> type) {
-        String json = cache.get(prefix + key);
+        return read(key, JSON.constructType(type));
+    }
+
+    /**
+     * The string map under {@code key}, {@code null} when there is none.
+     */
+    public Map<String, String> readMap(String key) {
+        return read(key, JSON.getTypeFactory().constructMapType(HashMap.class, String.class, String.class));
+    }
+
+    private <T> T read(String key, JavaType type) {
+        String json = cache.get(key);
         if (json == null) {
             return null;
         }
@@ -117,26 +131,11 @@ public class ZoomAccountState {
     }
 
     /**
-     * The string map under {@code key}, {@code null} when there is none.
-     */
-    public Map<String, String> readMap(String key) {
-        String json = cache.get(prefix + key);
-        if (json == null) {
-            return null;
-        }
-        try {
-            return JSON.readValue(json, STRING_MAP);
-        } catch (IOException e) {
-            throw new UncheckedIOException("Unreadable account cache entry " + key, e);
-        }
-    }
-
-    /**
      * Writes {@code value} as JSON; it lives five cycles.
      */
     public void write(String key, Object value) {
         try {
-            cache.put(prefix + key, JSON.writeValueAsString(value), cycle().multipliedBy(LIFETIME_CYCLES));
+            cache.put(key, JSON.writeValueAsString(value), cycle().multipliedBy(LIFETIME_CYCLES));
         } catch (IOException e) {
             throw new UncheckedIOException("Account cache entry " + key + " cannot be written", e);
         }
@@ -146,6 +145,6 @@ public class ZoomAccountState {
      * Drops the entry under {@code key}, so the next poll requests it again.
      */
     public void evict(String key) {
-        cache.evict(prefix + key);
+        cache.evict(key);
     }
 }

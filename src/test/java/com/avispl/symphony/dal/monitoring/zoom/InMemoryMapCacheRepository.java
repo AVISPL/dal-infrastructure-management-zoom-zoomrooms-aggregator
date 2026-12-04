@@ -14,12 +14,12 @@ import com.avispl.symphony.cache.api.repository.MapCacheRepository;
 /**
  * InMemoryMapCacheRepository
  * <p>
- * The host's Redis cache for tests: entries and their lifetimes in memory; {@link #expire(String)} and {@link #expireAll()} play the
+ * The host's Redis cache for tests: entries and their lifetimes in memory; {@link #expireAll()} plays the
  * passing of time.
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
- * @since 1.2.10
+ * @since 0.1.0
  */
 public class InMemoryMapCacheRepository implements MapCacheRepository<String, String> {
 
@@ -34,17 +34,10 @@ public class InMemoryMapCacheRepository implements MapCacheRepository<String, St
     }
 
     /**
-     * Every key, as the adapter wrote it (prefix included).
+     * Every key, as the adapter wrote it.
      */
     public Map<String, String> entries() {
         return values;
-    }
-
-    /**
-     * Drops the first entry whose key ends with {@code suffix}, as if it expired.
-     */
-    public void expire(String suffix) {
-        values.keySet().removeIf(key -> key.endsWith(suffix));
     }
 
     /**

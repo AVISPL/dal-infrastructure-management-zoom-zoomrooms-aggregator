@@ -16,12 +16,9 @@ import com.avispl.symphony.dal.monitoring.zoom.state.ZoomAccountState;
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
- * @since 1.2.10
+ * @since 0.1.0
  */
 public class ZoomSettingsController {
-
-    /** The room settings key of {@link com.avispl.symphony.dal.monitoring.zoom.poll.ZoomAccountPoller}. */
-    private static final String ROOM_SETTINGS = "settings";
 
     private final ZoomApi api;
     private final ZoomAccountState state;
@@ -43,7 +40,7 @@ public class ZoomSettingsController {
         }
         if (name.startsWith(PropertyNameConstants.ACCOUNT_CONTROLS_MEETING_SETTINGS_GROUP)
                 || name.startsWith(PropertyNameConstants.ACCOUNT_CONTROLS_ALERT_SETTINGS_GROUP)) {
-            Setting setting = settingOf(name);
+            ZoomRoomsSetting setting = settingOf(name);
             api.patch("rooms/account_settings?setting_type=" + setting.settingType(), patch(setting, normalize(property.getValue())));
             state.evict(ZoomAccountState.account(setting.settingType()));
             return;
@@ -56,31 +53,26 @@ public class ZoomSettingsController {
         if (roomId == null || roomId.isEmpty()) {
             throw new IllegalArgumentException("Room setting " + name + " needs the room's id");
         }
-        Setting setting = settingOf(name);
+        ZoomRoomsSetting setting = settingOf(name);
         // BatteryPercentage is a Numeric control, every other setting a Switch
         String value = name.endsWith(ZoomRoomsSetting.BatteryPercentage.name()) ? String.valueOf(property.getValue())
                 : normalize(property.getValue());
         api.patch("rooms/" + roomId + "/settings?setting_type=" + setting.settingType(), patch(setting, value));
-        state.evict(ZoomAccountState.room(roomId, ROOM_SETTINGS));
+        state.evict(ZoomAccountState.room(roomId, ZoomAccountState.SETTINGS));
     }
 
-    private static Setting settingOf(String property) {
-        Setting setting;
+    private static ZoomRoomsSetting settingOf(String property) {
         try {
-            setting = Setting.fromString(ZoomRoomsSetting.valueOf(property.substring(property.indexOf('#') + 1)).toString());
+            return ZoomRoomsSetting.valueOf(property.substring(property.indexOf('#') + 1));
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException("Unsupported control property: " + property, e);
         }
-        if (setting == null) {
-            throw new IllegalArgumentException("Unsupported control property: " + property);
-        }
-        return setting;
     }
 
     /**
      * {"parentNode": {"settingName": value}}
      */
-    private static Map<String, Map<String, String>> patch(Setting setting, String value) {
+    private static Map<String, Map<String, String>> patch(ZoomRoomsSetting setting, String value) {
         return Map.of(setting.parentNode(), Map.of(setting.settingName(), value));
     }
 

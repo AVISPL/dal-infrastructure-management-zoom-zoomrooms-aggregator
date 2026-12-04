@@ -15,7 +15,7 @@ import javax.crypto.spec.SecretKeySpec;
  * Requests older than {@link #MAX_AGE} are refused, so a captured request cannot be replayed later.
  *
  * @author Symphony Dev Team
- * @since 1.2.10
+ * @since 0.1.0
  */
 public final class ZoomWebhookSignature {
 

@@ -8,11 +8,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 
 import javax.security.auth.login.FailedLoginException;
 
@@ -25,13 +22,14 @@ import com.avispl.symphony.dal.monitoring.zoom.api.ZoomApi;
 import com.avispl.symphony.dal.monitoring.zoom.mapping.PropertyNameConstants;
 import com.avispl.symphony.dal.monitoring.zoom.mapping.RoomDeviceMapper;
 import com.avispl.symphony.dal.monitoring.zoom.mapping.ZoomMapping;
+import com.avispl.symphony.dal.monitoring.zoom.poll.Parallel;
 import com.avispl.symphony.dal.monitoring.zoom.poll.RoomsQuery;
 import com.avispl.symphony.dal.monitoring.zoom.poll.ZoomAccountPoller;
 import com.avispl.symphony.dal.monitoring.zoom.state.MetricsLimit;
 import com.avispl.symphony.dal.monitoring.zoom.state.ZoomAccountState;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 
 /**
  * ZoomAccountConnector
@@ -41,7 +39,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
- * @since 1.2.10
+ * @since 0.1.0
  */
 public class ZoomAccountConnector {
 
@@ -70,11 +68,9 @@ public class ZoomAccountConnector {
         Map<String, String> errors = new ConcurrentHashMap<>();
         List<AggregatedDevice> devices = new ArrayList<>();
         try {
-            List<JsonNode> rooms = RoomsQuery.list(settings, api);
+            ArrayNode rooms = RoomsQuery.list(settings, api);
             if (!rooms.isEmpty()) {
-                ObjectNode page = JsonNodeFactory.instance.objectNode();
-                rooms.forEach(page.putArray("rooms")::add);
-                devices.addAll(ZoomMapping.processor().extractDevices(page));
+                devices.addAll(ZoomMapping.processor().extractDevices(JsonNodeFactory.instance.objectNode().set("rooms", rooms)));
             }
             if (settings.isIncludeRoomDevices()) {
                 devices.addAll(roomDevices(rooms, errors));
@@ -119,46 +115,29 @@ public class ZoomAccountConnector {
     /**
      * Every room's devices, one request per room in parallel; a failed room adds an error keyed by its id.
      */
-    private List<AggregatedDevice> roomDevices(List<JsonNode> rooms, Map<String, String> errors) throws Exception {
-        if (rooms.isEmpty()) {
-            return List.of();
-        }
-        ExecutorService pool = Executors.newFixedThreadPool(Math.min(settings.getExecutorServiceThreadCount(), rooms.size()));
-        try {
-            List<Future<List<AggregatedDevice>>> tasks = new ArrayList<>();
-            for (JsonNode room : rooms) {
-                String roomId = room.path("room_id").asText();
-                tasks.add(pool.submit(() -> {
-                    List<AggregatedDevice> devices = new ArrayList<>();
-                    try {
-                        for (JsonNode node : api.getAll("rooms/" + roomId + "/devices?page_size=" + settings.getRoomRequestPageSize(), "devices")) {
-                            AggregatedDevice device = RoomDeviceMapper.map(roomId, node);
-                            if (device != null) {
-                                devices.add(device);
-                            }
-                        }
-                    } catch (FailedLoginException | ResourceNotReachableException e) {
-                        throw e;
-                    } catch (Exception e) {
-                        errors.put(roomId, settings.limitError(e.getMessage()));
-                    }
-                    return devices;
-                }));
-            }
-            List<AggregatedDevice> devices = new ArrayList<>();
-            for (Future<List<AggregatedDevice>> task : tasks) {
+    private List<AggregatedDevice> roomDevices(ArrayNode rooms, Map<String, String> errors) throws Exception {
+        List<Callable<List<AggregatedDevice>>> tasks = new ArrayList<>();
+        for (JsonNode room : rooms) {
+            String roomId = room.path("room_id").asText();
+            tasks.add(() -> {
+                List<AggregatedDevice> devices = new ArrayList<>();
                 try {
-                    devices.addAll(task.get());
-                } catch (ExecutionException e) {
-                    if (e.getCause() instanceof Exception cause) {
-                        throw cause;
+                    for (JsonNode node : RoomsQuery.devices(settings, api, roomId)) {
+                        AggregatedDevice device = RoomDeviceMapper.map(roomId, node);
+                        if (device != null) {
+                            devices.add(device);
+                        }
                     }
-                    throw new IllegalStateException(e.getCause());
+                } catch (FailedLoginException | ResourceNotReachableException | InterruptedException e) {
+                    throw e;
+                } catch (Exception e) {
+                    errors.put(roomId, settings.limitError(e.getMessage()));
                 }
-            }
-            return devices;
-        } finally {
-            pool.shutdownNow();
+                return devices;
+            });
         }
+        List<AggregatedDevice> devices = new ArrayList<>();
+        Parallel.run(settings.getExecutorServiceThreadCount(), tasks).forEach(devices::addAll);
+        return devices;
     }
 }

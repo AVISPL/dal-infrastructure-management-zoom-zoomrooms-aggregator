@@ -21,6 +21,7 @@ import com.avispl.symphony.api.dal.error.CommandFailureException;
 import com.avispl.symphony.dal.monitoring.zoom.ConnectionSettings;
 import com.avispl.symphony.dal.monitoring.zoom.FakeZoomApi;
 import com.avispl.symphony.dal.monitoring.zoom.InMemoryMapCacheRepository;
+import com.avispl.symphony.dal.monitoring.zoom.TestSettings;
 import com.avispl.symphony.dal.monitoring.zoom.state.MetricsLimit;
 import com.avispl.symphony.dal.monitoring.zoom.state.ZoomAccountState;
 
@@ -29,22 +30,19 @@ import com.avispl.symphony.dal.monitoring.zoom.state.ZoomAccountState;
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
- * @since 1.2.10
+ * @since 0.1.0
  */
 class ZoomAccountConnectorTest {
 
     private final InMemoryMapCacheRepository cache = new InMemoryMapCacheRepository();
-    private final ConnectionSettings settings = new ConnectionSettings();
+    private ConnectionSettings settings = TestSettings.withCredentials();
     private final String roomId = UUID.randomUUID().toString();
     private final FakeZoomApi zoom = new FakeZoomApi();
     private ZoomAccountState state;
 
     @BeforeEach
     void setUp() {
-        settings.setAccountId(UUID.randomUUID().toString());
-        settings.setLogin(UUID.randomUUID().toString());
-        settings.setPassword(UUID.randomUUID().toString());
-        state = new ZoomAccountState(cache, settings.getAccountId(), settings.getLogin());
+        state = new ZoomAccountState(cache);
         zoom.answer("rooms?", "{\"rooms\":[{\"room_id\":\"" + roomId + "\",\"id\":\"u\",\"name\":\"Board\",\"status\":\"Offline\"}]}");
     }
 
@@ -60,7 +58,7 @@ class ZoomAccountConnectorTest {
 
     @Test
     void connect_shouldListTheRoomDevicesToo_andReportAFailedRoom_whenRoomDevicesAreIncluded() {
-        settings.setIncludeRoomDevices(true);
+        settings = TestSettings.withCredentials("includeRoomDevices", "true");
         zoom.fail("rooms/" + roomId + "/devices", new CommandFailureException("zoom", "devices", "boom", 500));
 
         ConnectResult result = connector().connect();
@@ -81,7 +79,7 @@ class ZoomAccountConnectorTest {
 
     @Test
     void connect_shouldAskZoomNothing_whenCredentialsAreMissing() {
-        settings.setPassword(null);
+        settings = TestSettings.of("accountId", UUID.randomUUID().toString(), "login", UUID.randomUUID().toString());
 
         ConnectResult result = connector().connect();
 

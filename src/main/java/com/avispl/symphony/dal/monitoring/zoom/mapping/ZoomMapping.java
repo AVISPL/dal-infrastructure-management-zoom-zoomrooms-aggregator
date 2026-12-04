@@ -7,8 +7,11 @@ import java.io.UncheckedIOException;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 
+import com.avispl.symphony.api.dal.dto.control.AdvancedControllableProperty;
 import com.avispl.symphony.dal.aggregator.parser.AggregatedDeviceProcessor;
 import com.avispl.symphony.dal.aggregator.parser.PropertiesMappingParser;
 
@@ -20,7 +23,7 @@ import com.avispl.symphony.dal.aggregator.parser.PropertiesMappingParser;
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
- * @since 1.2.10
+ * @since 0.1.0
  */
 public final class ZoomMapping {
 
@@ -49,6 +52,21 @@ public final class ZoomMapping {
      */
     public static AggregatedDeviceProcessor processor() {
         return PROCESSOR;
+    }
+
+    /**
+     * Drops the controls Zoom returned no value for, each with its property; a kept control's property shows the control's value.
+     */
+    static void dropUnsetControls(List<AdvancedControllableProperty> controls, Map<String, String> properties) {
+        controls.removeIf(control -> {
+            String value = String.valueOf(control.getValue());
+            if (control.getValue() == null || value.isEmpty()) {
+                properties.remove(control.getName());
+                return true;
+            }
+            properties.put(control.getName(), value);
+            return false;
+        });
     }
 
     /**

@@ -10,7 +10,7 @@ package com.avispl.symphony.dal.monitoring.zoom.state;
  * @param at epoch millis of the join event
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
- * @since 1.2.10
+ * @since 0.1.0
  */
 public record JoinedMeeting(String meetingId, long at) {
 }

@@ -25,6 +25,7 @@ import com.avispl.symphony.api.dal.error.CommandFailureException;
 import com.avispl.symphony.dal.monitoring.zoom.ConnectionSettings;
 import com.avispl.symphony.dal.monitoring.zoom.FakeZoomApi;
 import com.avispl.symphony.dal.monitoring.zoom.InMemoryMapCacheRepository;
+import com.avispl.symphony.dal.monitoring.zoom.TestSettings;
 import com.avispl.symphony.dal.monitoring.zoom.state.CachedResponse;
 import com.avispl.symphony.dal.monitoring.zoom.state.InCallOverride;
 import com.avispl.symphony.dal.monitoring.zoom.state.MetricsLimit;
@@ -35,14 +36,14 @@ import com.avispl.symphony.dal.monitoring.zoom.state.ZoomAccountState;
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
- * @since 1.2.10
+ * @since 0.1.0
  */
 class ZoomAccountPollerTest {
 
     private static final Duration CYCLE = Duration.ofMinutes(1);
 
     private final InMemoryMapCacheRepository cache = new InMemoryMapCacheRepository();
-    private final ConnectionSettings settings = new ConnectionSettings();
+    private ConnectionSettings settings = TestSettings.withCredentials();
     private final String roomA = UUID.randomUUID().toString();
     private final String roomB = UUID.randomUUID().toString();
     private final String userA = UUID.randomUUID().toString();
@@ -50,9 +51,6 @@ class ZoomAccountPollerTest {
 
     @BeforeEach
     void setUp() {
-        settings.setAccountId(UUID.randomUUID().toString());
-        settings.setLogin(UUID.randomUUID().toString());
-        settings.setPassword(UUID.randomUUID().toString());
         zoom = new FakeZoomApi()
                 .answer("rooms?", "{\"rooms\":[" + room(roomA, userA) + "," + room(roomB, UUID.randomUUID().toString()) + "]}")
                 .answer("metrics/zoomrooms?", "{\"zoom_rooms\":[{\"id\":\"" + roomA + "\",\"device_ip\":\"10.0.0.1\",\"status\":\"In Meeting\"}]}")
@@ -103,7 +101,7 @@ class ZoomAccountPollerTest {
     void poll_shouldKeepTheCachedGroupAndReportTheRoomError_whenTheGroupFailsAfterItWasCached() {
         poller().poll(scope(roomA));
         zoom.fail("users/", new CommandFailureException("zoom", "users", "boom", 500));
-        dueNow(ZoomAccountState.room(roomA, ZoomAccountPoller.USER));
+        dueNow(ZoomAccountState.room(roomA, ZoomAccountState.USER));
 
         PollResult result = poller().poll(scope(roomA));
 
@@ -133,6 +131,18 @@ class ZoomAccountPollerTest {
         assertEquals("Invalid client secret", result.getErrors().get("LoginError"));
         Map<String, String> statistics = ((ExtendedStatistics) result.getAggregatorStatistics().get(0)).getStatistics();
         assertEquals("Invalid client secret", statistics.get("Errors#LoginError"));
+    }
+
+    @Test
+    void poll_shouldStop_whenInterruptedWhileListingTheRooms() {
+        zoom.fail("rooms?", new InterruptedException());
+
+        PollResult result = poller().poll(scope(roomA));
+
+        assertTrue(Thread.interrupted(), "the interrupt is kept for the host");
+        assertEquals("poll interrupted", result.getErrors().get(ZoomAccountPoller.POLL_ERROR_KEY));
+        assertFalse(result.getErrors().containsKey("ZoomRoomsListRetrievalError"));
+        assertEquals(0, zoom.count("metrics/zoomrooms?"), "an interrupted poll asks Zoom nothing more");
     }
 
     @Test
@@ -179,7 +189,7 @@ class ZoomAccountPollerTest {
 
     @Test
     void poll_shouldListRoomsOfTheConfiguredLocationsOnly() {
-        settings.setZoomRoomLocations("HQ");
+        settings = TestSettings.withCredentials("zoomRoomLocations", "HQ");
         zoom.answer("rooms/locations", "{\"locations\":[{\"id\":\"loc1\",\"name\":\"HQ\"},{\"id\":\"loc2\",\"name\":\"HQ2\"}]}");
 
         poller().poll(scope(roomA));
@@ -200,7 +210,7 @@ class ZoomAccountPollerTest {
     }
 
     private ZoomAccountState state() {
-        return new ZoomAccountState(cache, settings.getAccountId(), settings.getLogin());
+        return new ZoomAccountState(cache);
     }
 
     private static PollScope scope(String... devices) {

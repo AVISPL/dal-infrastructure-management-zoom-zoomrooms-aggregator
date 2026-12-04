@@ -18,7 +18,7 @@ import com.fasterxml.jackson.databind.JsonNode;
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
- * @since 1.2.10
+ * @since 0.1.0
  */
 public final class RoomDeviceMapper {
 
@@ -32,36 +32,36 @@ public final class RoomDeviceMapper {
      * The device of one entry of {@code rooms/{roomId}/devices}; {@code null} if the entry has no id.
      */
     public static AggregatedDevice map(String roomId, JsonNode node) {
-        String deviceId = node.at(PropertyNameConstants.ID_PATH).asText();
+        String deviceId = node.at("/id").asText();
         if (deviceId.isEmpty()) {
             return null;
         }
         AggregatedDevice device = new AggregatedDevice();
         device.setDeviceId(deviceId);
-        String serialNumber = node.at(PropertyNameConstants.SERIAL_NUMBER_PATH).asText();
-        String hostname = node.at(PropertyNameConstants.HOSTNAME_PATH).asText();
-        String roomName = node.at(PropertyNameConstants.ROOM_NAME_PATH).asText();
-        device.setDeviceName(String.format(PropertyNameConstants.ROOM_DEVICE_NAME_PATTERN, roomName, hostname.isEmpty() ? serialNumber : hostname));
+        String serialNumber = node.at("/serial_number").asText();
+        String hostname = node.at("/device_hostname").asText();
+        String roomName = node.at("/room_name").asText();
+        device.setDeviceName(String.format("%s: %s", roomName, hostname.isEmpty() ? serialNumber : hostname));
         device.setSerialNumber(serialNumber);
-        device.setDeviceModel(node.at(PropertyNameConstants.MODEL_PATH).asText());
+        device.setDeviceModel(node.at("/device_model").asText());
 
-        String type = capitalizeFirst(node.at(PropertyNameConstants.TYPE_PATH).asText());
-        String manufacturer = capitalizeFirst(node.at(PropertyNameConstants.MANUFACTURER_PATH).asText());
+        String type = capitalizeFirst(node.at("/device_type").asText());
+        String manufacturer = capitalizeFirst(node.at("/device_manufacturer").asText());
         applyCatalog(device, type.isEmpty() ? "Computer" : type, manufacturer.isEmpty() ? "Other" : manufacturer);
 
-        device.setDeviceOnline(DeviceStatus.isOnline(node.at(PropertyNameConstants.STATUS_PATH).asText()));
+        device.setDeviceOnline(DeviceStatus.isOnline(node.at("/status").asText()));
         List<String> macAddresses = new ArrayList<>();
-        for (JsonNode macAddress : node.at(PropertyNameConstants.MAC_ADDRESS_PATH)) {
+        for (JsonNode macAddress : node.at("/device_mac_addresses")) {
             macAddresses.add(formatMacAddress(macAddress.asText()));
         }
         device.setMacAddresses(macAddresses);
 
         Map<String, String> properties = new HashMap<>();
-        properties.put(PropertyNameConstants.DEVICE_SYSTEM_KEY, node.at(PropertyNameConstants.SYSTEM_PATH).asText());
-        properties.put(PropertyNameConstants.DEVICE_APP_VERSION_KEY, node.at(PropertyNameConstants.APP_VERSION_PATH).asText());
-        properties.put(PropertyNameConstants.DEVICE_FIRMWARE_KEY, node.at(PropertyNameConstants.FIRMWARE_PATH).asText());
-        properties.put(PropertyNameConstants.DEVICE_IP_ADDRESS_KEY, node.at(PropertyNameConstants.IP_ADDRESS_PATH).asText());
-        properties.put(PropertyNameConstants.DEVICE_DEVICE_TYPE_KEY, node.at(PropertyNameConstants.TYPE_PATH).asText());
+        properties.put("System", node.at("/device_system").asText());
+        properties.put("AppVersion", node.at("/app_version").asText());
+        properties.put("Firmware", node.at("/device_firmware").asText());
+        properties.put("IPAddress", node.at("/ip_address").asText());
+        properties.put("DeviceType", node.at("/device_type").asText());
         properties.put("UpdateTime", String.valueOf(new Date()));
         properties.put(ZOOM_ROOM_ID_PROPERTY, roomId);
         device.setProperties(properties);

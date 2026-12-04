@@ -16,7 +16,7 @@ import java.time.format.DateTimeFormatter;
  * @param blockedUntil epoch millis before which the metrics are not requested; 0 when not blocked
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
- * @since 1.2.10
+ * @since 0.1.0
  */
 public record MetricsLimit(Integer remaining, long blockedUntil) {
 
@@ -47,6 +47,13 @@ public record MetricsLimit(Integer remaining, long blockedUntil) {
             return LocalDate.now(ZoneOffset.UTC).plusDays(1).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli();
         }
         return null;
+    }
+
+    /**
+     * Whether at least {@code threshold} requests are known to remain for the day.
+     */
+    public boolean leaves(long threshold) {
+        return remaining != null && remaining >= threshold;
     }
 
     /**

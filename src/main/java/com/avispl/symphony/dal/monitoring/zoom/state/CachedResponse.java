@@ -14,7 +14,7 @@ import com.fasterxml.jackson.databind.JsonNode;
  * @param body the response; {@code null} when Zoom has nothing (404, no devices)
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
- * @since 1.2.10
+ * @since 0.1.0
  */
 public record CachedResponse(long at, long due, JsonNode body) {
 

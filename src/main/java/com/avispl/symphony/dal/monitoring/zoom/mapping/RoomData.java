@@ -14,7 +14,7 @@ import com.fasterxml.jackson.databind.JsonNode;
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
- * @since 1.2.10
+ * @since 0.1.0
  */
 public final class RoomData {
 
@@ -51,15 +51,8 @@ public final class RoomData {
     /**
      * Retrieves {@code room}
      */
-    public JsonNode roomJson() {
+    public JsonNode room() {
         return room;
-    }
-
-    /**
-     * Retrieves {@code metricsAt}
-     */
-    public Long metricsAt() {
-        return metricsAt;
     }
 
     /**
@@ -67,27 +60,6 @@ public final class RoomData {
      */
     public MetricsLimit metricsLimit() {
         return metricsLimit;
-    }
-
-    /**
-     * Retrieves {@code user}
-     */
-    public CachedResponse userResponse() {
-        return user;
-    }
-
-    /**
-     * Retrieves {@code devices}
-     */
-    public CachedResponse devicesResponse() {
-        return devices;
-    }
-
-    /**
-     * Retrieves {@code settings}
-     */
-    public CachedResponse settingsResponse() {
-        return settings;
     }
 
     /**

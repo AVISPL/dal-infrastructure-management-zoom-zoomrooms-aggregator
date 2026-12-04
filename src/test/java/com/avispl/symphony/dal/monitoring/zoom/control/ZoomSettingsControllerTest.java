@@ -23,7 +23,7 @@ import com.avispl.symphony.dal.monitoring.zoom.state.ZoomAccountState;
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
- * @since 1.2.10
+ * @since 0.1.0
  */
 class ZoomSettingsControllerTest {
 
@@ -33,8 +33,8 @@ class ZoomSettingsControllerTest {
 
     @BeforeEach
     void setUp() {
-        state = new ZoomAccountState(new InMemoryMapCacheRepository(), UUID.randomUUID().toString(), UUID.randomUUID().toString());
-        state.write(ZoomAccountState.room(roomId, "settings"), new CachedResponse(1L, Long.MAX_VALUE, null));
+        state = new ZoomAccountState(new InMemoryMapCacheRepository());
+        state.write(ZoomAccountState.room(roomId, ZoomAccountState.SETTINGS), new CachedResponse(1L, Long.MAX_VALUE, null));
         state.write(ZoomAccountState.account("meeting"), new CachedResponse(1L, Long.MAX_VALUE, null));
     }
 
@@ -43,7 +43,7 @@ class ZoomSettingsControllerTest {
         new ZoomSettingsController(zoom, state).control(new ControllableProperty("RoomControlsMeetingSettings#UpcomingMeetingAlert", "0", roomId));
 
         assertEquals("PATCH rooms/" + roomId + "/settings?setting_type=meeting", zoom.requests().get(0));
-        assertNull(state.read(ZoomAccountState.room(roomId, "settings"), CachedResponse.class));
+        assertNull(state.read(ZoomAccountState.room(roomId, ZoomAccountState.SETTINGS), CachedResponse.class));
         assertNotNull(state.read(ZoomAccountState.account("meeting"), CachedResponse.class));
     }
 

@@ -3,9 +3,8 @@ package com.avispl.symphony.dal.monitoring.zoom.api;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
 import java.util.Base64;
-import java.util.List;
+import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
 
 import javax.security.auth.login.FailedLoginException;
@@ -23,13 +22,13 @@ import org.springframework.web.client.RestTemplate;
 import com.avispl.symphony.api.dal.error.CommandFailureException;
 import com.avispl.symphony.api.dal.error.ResourceNotReachableException;
 import com.avispl.symphony.dal.communicator.RestCommunicator;
-
 import com.avispl.symphony.dal.monitoring.zoom.ConnectionSettings;
 import com.avispl.symphony.dal.monitoring.zoom.state.AccessToken;
 import com.avispl.symphony.dal.monitoring.zoom.state.MetricsLimit;
 import com.avispl.symphony.dal.monitoring.zoom.state.ZoomAccountState;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 
 /**
  * ZoomApiClient
@@ -40,7 +39,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
- * @since 1.2.10
+ * @since 0.1.0
  */
 public class ZoomApiClient extends RestCommunicator implements ZoomApi {
 
@@ -81,46 +80,21 @@ public class ZoomApiClient extends RestCommunicator implements ZoomApi {
 
     @Override
     public JsonNode get(String path) throws Exception {
-        boolean renewed = false;
-        for (int attempt = 1; ; attempt++) {
-            try {
-                // the body as text, parsed here: the host's RestTemplate may convert JSON with Jackson 3, which cannot make this JsonNode
-                String body = doGet(path, String.class);
-                return body == null || body.isEmpty() ? null : JSON.readTree(body);
-            } catch (FailedLoginException e) {
-                // RestCommunicator turns a 401 into this
-                if (renewed) {
-                    throw e;
-                }
-                renewed = true;
-                renewToken();
-                continue;
-            } catch (CommandFailureException e) {
-                int code = e.getStatusCode();
-                if (code == 404) {
-                    return null;
-                }
-                if (code == 401 || code == 403) {
-                    throw unauthorized(path, e);
-                }
-                if (code != 429 || path.contains("metrics") || attempt >= ATTEMPTS) {
-                    throw e;
-                }
-            } catch (IllegalStateException e) {
-                // a broken pooled connection: start a new one, as the CommProxy adapter does
-                if (attempt >= ATTEMPTS) {
-                    throw e;
-                }
-                disconnect();
-                connect();
+        try {
+            // the body as text, parsed here: the host's RestTemplate may convert JSON with Jackson 3, which cannot make this JsonNode
+            String body = request(path, () -> doGet(path, String.class));
+            return body == null || body.isEmpty() ? null : JSON.readTree(body);
+        } catch (CommandFailureException e) {
+            if (e.getStatusCode() == 404) {
+                return null;
             }
-            TimeUnit.MILLISECONDS.sleep(RETRY_PAUSE_MS);
+            throw e;
         }
     }
 
     @Override
-    public List<JsonNode> getAll(String path, String itemsField) throws Exception {
-        List<JsonNode> items = new ArrayList<>();
+    public ArrayNode getAll(String path, String itemsField) throws Exception {
+        ArrayNode items = JSON.createArrayNode();
         String nextPageToken = null;
         do {
             JsonNode page = get(nextPageToken == null ? path : path + "&next_page_token=" + nextPageToken);
@@ -135,12 +109,20 @@ public class ZoomApiClient extends RestCommunicator implements ZoomApi {
 
     @Override
     public void patch(String path, Object body) throws Exception {
+        request(path, () -> doPatch(path, body, String.class));
+    }
+
+    /**
+     * One request by the client's rules: the token is renewed once on a 401, a per-second 429 is retried (never a metrics one), a broken
+     * pooled connection is replaced. A 401 or 403 that remains is a refused login.
+     */
+    private String request(String path, Callable<String> call) throws Exception {
         boolean renewed = false;
         for (int attempt = 1; ; attempt++) {
             try {
-                doPatch(path, body, String.class);
-                return;
+                return call.call();
             } catch (FailedLoginException e) {
+                // RestCommunicator turns a 401 into this
                 if (renewed) {
                     throw e;
                 }
@@ -148,9 +130,20 @@ public class ZoomApiClient extends RestCommunicator implements ZoomApi {
                 renewToken();
                 continue;
             } catch (CommandFailureException e) {
-                if (e.getStatusCode() != 429 || attempt >= ATTEMPTS) {
+                int code = e.getStatusCode();
+                if (code == 401 || code == 403) {
+                    throw unauthorized(path, e);
+                }
+                if (code != 429 || path.contains("metrics") || attempt >= ATTEMPTS) {
                     throw e;
                 }
+            } catch (IllegalStateException e) {
+                // a broken pooled connection: start a new one, as the CommProxy adapter does
+                if (attempt >= ATTEMPTS) {
+                    throw e;
+                }
+                disconnect();
+                connect();
             }
             TimeUnit.MILLISECONDS.sleep(RETRY_PAUSE_MS);
         }

@@ -11,16 +11,18 @@ import com.avispl.symphony.dal.monitoring.zoom.api.ZoomApi;
 import com.avispl.symphony.dal.monitoring.zoom.mapping.PropertyNameConstants;
 import com.avispl.symphony.dal.monitoring.zoom.mapping.ZoomMapping;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 
 /**
  * RoomsQuery
  * <p>
  * The account's rooms as Zoom lists them, with the configured filters: location names (each matched whole; none found means no rooms)
- * and room types.
+ * and room types. And a room's devices.
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
- * @since 1.2.10
+ * @since 0.1.0
  */
 public final class RoomsQuery {
 
@@ -30,8 +32,8 @@ public final class RoomsQuery {
     /**
      * Every room entry of {@code rooms}, in Zoom's order.
      */
-    public static List<JsonNode> list(ConnectionSettings settings, ZoomApi api) throws Exception {
-        List<JsonNode> rooms = new ArrayList<>();
+    public static ArrayNode list(ConnectionSettings settings, ZoomApi api) throws Exception {
+        ArrayNode rooms = JsonNodeFactory.instance.arrayNode();
         for (String location : locationIds(settings, api)) {
             for (JsonNode room : api.getAll(roomsPath(settings, location), "rooms")) {
                 if (room.hasNonNull("room_id")) {
@@ -40,6 +42,13 @@ public final class RoomsQuery {
             }
         }
         return rooms;
+    }
+
+    /**
+     * Every entry of {@code rooms/{roomId}/devices}.
+     */
+    public static ArrayNode devices(ConnectionSettings settings, ZoomApi api, String roomId) throws Exception {
+        return api.getAll("rooms/" + roomId + "/devices?page_size=" + settings.getRoomRequestPageSize(), "devices");
     }
 
     /**

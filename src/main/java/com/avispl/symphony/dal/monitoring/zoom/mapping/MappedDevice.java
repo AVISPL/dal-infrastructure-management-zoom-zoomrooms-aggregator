@@ -16,7 +16,7 @@ import com.avispl.symphony.api.dal.dto.monitor.aggregator.AggregatedDevice;
  * @param times when each value came, unmodifiable
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
- * @since 1.2.10
+ * @since 0.1.0
  */
 public record MappedDevice(AggregatedDevice device, Map<String, Long> times) {
 

@@ -24,7 +24,7 @@ import com.avispl.symphony.dal.monitoring.zoom.state.MetricsLimit;
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
- * @since 1.2.10
+ * @since 0.1.0
  */
 public final class AggregatorStatisticsMapper {
 
@@ -48,15 +48,7 @@ public final class AggregatorStatisticsMapper {
         if (settings.isDisplayAccountSettings()) {
             applyAccountSettings(accountSettings.get("meeting"), "AccountMeetingSettings", statistics, controls);
             applyAccountSettings(accountSettings.get("alert"), "AccountAlertSettings", statistics, controls);
-            controls.removeIf(control -> {
-                String value = String.valueOf(control.getValue());
-                if (control.getValue() == null || value.isEmpty()) {
-                    statistics.remove(control.getName());
-                    return true;
-                }
-                statistics.put(control.getName(), value);
-                return false;
-            });
+            ZoomMapping.dropUnsetControls(controls, statistics);
         }
         statistics.put(PropertyNameConstants.ADAPTER_VERSION, ZoomMapping.version("mock.aggregator.version"));
         statistics.put(PropertyNameConstants.ADAPTER_BUILD_DATE, ZoomMapping.version("mock.aggregator.build.date"));
@@ -86,7 +78,7 @@ public final class AggregatorStatisticsMapper {
     /**
      * Errors#Count with the total, then at most {@code maxErrorCount} errors: account errors first, then by key. Nothing without errors.
      */
-    static void reportErrors(Map<String, String> statistics, Map<String, String> errors, int maxErrorCount) {
+    static void reportErrors(Map<String, String> statistics, Map<String, String> errors, long maxErrorCount) {
         if (errors.isEmpty()) {
             return;
         }

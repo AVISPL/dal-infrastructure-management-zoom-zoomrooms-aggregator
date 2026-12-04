@@ -1,7 +1,6 @@
 /* Copyright (c) 2026 AVI-SPL Inc. All Rights Reserved. */
 package com.avispl.symphony.dal.monitoring.zoom;
 
-import java.util.Collections;
 import java.util.List;
 
 import com.avispl.symphony.api.dal.cloud.AccountConnector;
@@ -31,21 +30,16 @@ import com.avispl.symphony.dal.monitoring.zoom.webhook.ZoomWebhookReceiver;
  * ZoomMonitoringAdapter
  * <p>
  * The Zoom Rooms adapter of the cloud monitoring service. The host builds one per call: {@link #open} with the settings and the account
- * cache, one call, {@link #close()}. Nothing outlives the object but what the cache keeps. Before a successful {@code open} every
- * operation fails with {@link #NO_CACHE_ERROR_KEY}.
+ * cache, one call, {@link #close()}. Nothing outlives the object but what the cache keeps. The operations need a successful {@code open}:
+ * the host gives nobody an adapter whose {@code open} failed.
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
- * @since 1.2.10
+ * @since 0.1.0
  */
 public class ZoomMonitoringAdapter implements MonitoringAdapter, AccountPoller, WebhookReceiver, AccountConnector, AccountController {
 
-    /** Error key of every operation before the host opened the adapter with an account cache. */
-    public static final String NO_CACHE_ERROR_KEY = "NoAccountCache";
-
-    private static final String NO_CACHE = "no account cache: the hosting service must open the adapter with one";
-
-    private ConnectionSettings settings = new ConnectionSettings();
+    private ConnectionSettings settings;
     private ZoomAccountState state;
     private ZoomApiClient api;
 
@@ -55,19 +49,15 @@ public class ZoomMonitoringAdapter implements MonitoringAdapter, AccountPoller, 
     }
 
     /**
-     * @throws IllegalArgumentException without an account cache, or for a setting that does not parse
+     * @throws IllegalArgumentException for a setting that does not parse
      */
     @Override
     public void open(AdapterSettings values, MapCacheRepository<String, String> accountCache) throws Exception {
-        if (accountCache == null) {
-            throw new IllegalArgumentException("accountCache is required");
-        }
-        settings = ConnectionSettings.from(values == null ? new AdapterSettings(null) : values);
-        ZoomAccountState opened = new ZoomAccountState(accountCache, settings.getAccountId(), settings.getLogin());
+        settings = new ConnectionSettings(values);
+        state = new ZoomAccountState(accountCache);
         // kept before init, so close() releases a client whose init failed
-        api = new ZoomApiClient(settings, opened);
+        api = new ZoomApiClient(settings, state);
         api.init();
-        state = opened;
     }
 
     @Override
@@ -76,38 +66,25 @@ public class ZoomMonitoringAdapter implements MonitoringAdapter, AccountPoller, 
             api.destroy();
         }
         api = null;
-        state = null;
     }
 
     @Override
     public PollResult poll(PollScope scope) {
-        if (state == null) {
-            return PollResult.builder().errors(Collections.singletonMap(NO_CACHE_ERROR_KEY, NO_CACHE)).build();
-        }
         return new ZoomAccountPoller(settings, api, state).poll(scope);
     }
 
     @Override
     public WebhookReply receive(WebhookRequest request) {
-        if (state == null) {
-            return WebhookReply.reject(503, NO_CACHE);
-        }
         return new ZoomWebhookReceiver(settings, state).receive(request);
     }
 
     @Override
     public ConnectResult connect() {
-        if (state == null) {
-            return new ConnectResult(null, Collections.singletonMap(NO_CACHE_ERROR_KEY, NO_CACHE));
-        }
         return new ZoomAccountConnector(settings, api, state).connect();
     }
 
     @Override
     public AdapterStatus status() {
-        if (state == null) {
-            return new AdapterStatus(AdapterStatus.State.FAILING, Collections.singletonMap(NO_CACHE_ERROR_KEY, NO_CACHE), null, null);
-        }
         return new ZoomAccountConnector(settings, api, state).status();
     }
 
@@ -116,9 +93,6 @@ public class ZoomMonitoringAdapter implements MonitoringAdapter, AccountPoller, 
      */
     @Override
     public ControlResult control(ControllableProperty property) {
-        if (state == null) {
-            return ControlResult.failed(NO_CACHE);
-        }
         try {
             new ZoomSettingsController(api, state).control(property);
             return ControlResult.applied();

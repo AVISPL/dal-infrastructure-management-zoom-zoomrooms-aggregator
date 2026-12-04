@@ -18,7 +18,7 @@ import com.avispl.symphony.dal.monitoring.zoom.state.InCallOverride;
 import com.avispl.symphony.dal.monitoring.zoom.state.JoinedMeeting;
 import com.avispl.symphony.dal.monitoring.zoom.state.ZoomAccountState;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 /**
@@ -38,12 +38,11 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
- * @since 1.2.10
+ * @since 0.1.0
  */
 public class ZoomWebhookReceiver {
 
     private static final Log logger = LogFactory.getLog(ZoomWebhookReceiver.class);
-    private static final ObjectMapper JSON = new ObjectMapper();
 
     private final ConnectionSettings settings;
     private final ZoomAccountState state;
@@ -67,7 +66,7 @@ public class ZoomWebhookReceiver {
 
     private WebhookReply judge(WebhookRequest request) throws Exception {
         String secret = settings.getWebhookSecretToken();
-        if (ConnectionSettings.isBlank(secret)) {
+        if (secret == null) {
             return WebhookReply.reject(401, "no webhook secret token configured");
         }
         if (!ZoomWebhookSignature.valid(secret, request.getHeaders().get("x-zm-request-timestamp"), request.getBody(),
@@ -82,33 +81,32 @@ public class ZoomWebhookReceiver {
             logger.warn("Zoom webhook request skipped: " + e.getMessage());
             return WebhookReply.accept();
         }
-        if (event.getType() == ZoomWebhookEvent.Type.URL_VALIDATION) {
-            String plainToken = JSON.readTree(request.getBody()).path("payload").path("plainToken").asText();
-            ObjectNode answer = JSON.createObjectNode();
-            answer.put("plainToken", plainToken);
-            answer.put("encryptedToken", ZoomWebhookSignature.hmacHex(secret, plainToken));
+        if (event.type() == ZoomWebhookEvent.Type.URL_VALIDATION) {
+            ObjectNode answer = JsonNodeFactory.instance.objectNode();
+            answer.put("plainToken", event.plainToken());
+            answer.put("encryptedToken", ZoomWebhookSignature.hmacHex(secret, event.plainToken()));
             return WebhookReply.answer(200, "application/json", answer.toString());
         }
-        long at = event.getOccurredAt() != null ? event.getOccurredAt().toEpochMilli()
+        long at = event.occurredAt() != null ? event.occurredAt().toEpochMilli()
                 : request.getReceivedAt() != null ? request.getReceivedAt().getTime() : System.currentTimeMillis();
         Rooms rooms = new Rooms(state.read(ZoomAccountState.ROOMS, CachedResponse.class));
         Set<String> poll = new LinkedHashSet<>();
         boolean inventoryChanged = false;
-        switch (event.getType()) {
-            case MEETING_STARTED -> inCall(rooms.byUser(event.getHostId()), true, at, poll);
+        switch (event.type()) {
+            case MEETING_STARTED -> inCall(rooms.byUser(event.hostId()), true, at, poll);
             case MEETING_ENDED -> {
-                inCall(rooms.byUser(event.getHostId()), false, at, poll);
-                endJoinedMeeting(rooms, event.getMeetingId(), at, poll);
+                inCall(rooms.byUser(event.hostId()), false, at, poll);
+                endJoinedMeeting(rooms, event.meetingId(), at, poll);
             }
-            case PARTICIPANT_JOINED -> participant(rooms.byUser(event.getParticipantUserId()), event.getMeetingId(), true, at, poll);
-            case PARTICIPANT_LEFT -> participant(rooms.byUser(event.getParticipantUserId()), event.getMeetingId(), false, at, poll);
-            case ROOM_ALERT, ROOM_UPDATED -> addRoom(rooms.byRoomOrUser(event.getObjectId()), poll);
+            case PARTICIPANT_JOINED -> participant(rooms.byUser(event.participantUserId()), event.meetingId(), true, at, poll);
+            case PARTICIPANT_LEFT -> participant(rooms.byUser(event.participantUserId()), event.meetingId(), false, at, poll);
+            case ROOM_ALERT, ROOM_UPDATED -> addRoom(rooms.byRoomOrUser(event.objectId()), poll);
             case ROOM_CREATED -> inventoryChanged = true;
             case ROOM_DELETED -> {
                 inventoryChanged = true;
-                addRoom(rooms.byRoomOrUser(event.getObjectId()), poll);
+                addRoom(rooms.byRoomOrUser(event.objectId()), poll);
             }
-            default -> logger.info("Zoom webhook event " + event.getRawType() + " ignored");
+            default -> logger.info("Zoom webhook event " + event.rawType() + " ignored");
         }
         return WebhookReply.accept(poll, inventoryChanged);
     }

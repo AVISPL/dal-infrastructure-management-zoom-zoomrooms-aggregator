@@ -28,9 +28,11 @@ import org.springframework.web.client.RestTemplate;
 import com.avispl.symphony.api.dal.error.CommandFailureException;
 import com.avispl.symphony.dal.monitoring.zoom.ConnectionSettings;
 import com.avispl.symphony.dal.monitoring.zoom.InMemoryMapCacheRepository;
+import com.avispl.symphony.dal.monitoring.zoom.TestSettings;
 import com.avispl.symphony.dal.monitoring.zoom.state.AccessToken;
 import com.avispl.symphony.dal.monitoring.zoom.state.ZoomAccountState;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
@@ -39,7 +41,7 @@ import com.sun.net.httpserver.HttpServer;
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
- * @since 1.2.10
+ * @since 0.1.0
  */
 class ZoomApiClientTest {
 
@@ -57,15 +59,9 @@ class ZoomApiClientTest {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/", this::answer);
         server.start();
-        settings = new ConnectionSettings();
-        settings.setProtocol("http");
-        settings.setHost("127.0.0.1");
-        settings.setPort(server.getAddress().getPort());
-        settings.setZoomOAuthHostname("127.0.0.1:" + server.getAddress().getPort());
-        settings.setAccountId(UUID.randomUUID().toString());
-        settings.setLogin(UUID.randomUUID().toString());
-        settings.setPassword(UUID.randomUUID().toString());
-        state = new ZoomAccountState(cache, settings.getAccountId(), settings.getLogin());
+        String port = String.valueOf(server.getAddress().getPort());
+        settings = TestSettings.withCredentials("protocol", "http", "host", "127.0.0.1", "port", port, "zoomOAuthHostname", "127.0.0.1:" + port);
+        state = new ZoomAccountState(cache);
         client = new ZoomApiClient(settings, state);
         client.init();
     }
@@ -82,7 +78,7 @@ class ZoomApiClientTest {
         answer("/oauth/token", 200, "{\"access_token\":\"" + token + "\",\"expires_in\":3600}");
         answer("/v2/users/u1", 200, "{\"id\":\"u1\"}");
         answer("/v2/users/u1", 200, "{\"id\":\"u1\"}");
-        ZoomApiClient other = new ZoomApiClient(settings, new ZoomAccountState(cache, settings.getAccountId(), settings.getLogin()));
+        ZoomApiClient other = new ZoomApiClient(settings, new ZoomAccountState(cache));
         other.init();
 
         client.get("users/u1");
@@ -192,7 +188,7 @@ class ZoomApiClientTest {
         answer("/v2/rooms", 200, "{\"rooms\":[{\"room_id\":\"a\"}],\"next_page_token\":\"p2\"}");
         answer("/v2/rooms", 200, "{\"rooms\":[{\"room_id\":\"b\"}],\"next_page_token\":\"\"}");
 
-        List<JsonNode> rooms = client.getAll("rooms?page_size=1", "rooms");
+        ArrayNode rooms = client.getAll("rooms?page_size=1", "rooms");
 
         assertEquals(2, rooms.size());
         assertEquals("b", rooms.get(1).path("room_id").asText());
