@@ -65,7 +65,7 @@ public class ZoomWebhookReceiver {
     }
 
     private WebhookReply judge(WebhookRequest request) throws Exception {
-        String secret = settings.getWebhookSecretToken();
+        String secret = settings.getString("webhookSecretToken");
         if (secret == null) {
             return WebhookReply.reject(401, "no webhook secret token configured");
         }

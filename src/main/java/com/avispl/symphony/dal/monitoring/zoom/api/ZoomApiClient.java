@@ -70,11 +70,11 @@ public class ZoomApiClient extends RestCommunicator implements ZoomApi {
     public ZoomApiClient(ConnectionSettings settings, ZoomAccountState state) {
         this.settings = settings;
         this.state = state;
-        setHost(settings.getHost());
-        setPort(settings.getPort());
-        setProtocol(settings.getProtocol());
-        setLogin(settings.getLogin());
-        setPassword(settings.getPassword());
+        setHost(settings.getString("host"));
+        setPort(settings.getInt("port"));
+        setProtocol(settings.getString("protocol"));
+        setLogin(settings.getString("login"));
+        setPassword(settings.getString("password"));
         setBaseUri("v2");
     }
 
@@ -196,7 +196,7 @@ public class ZoomApiClient extends RestCommunicator implements ZoomApi {
     protected HttpHeaders putExtraRequestHeaders(HttpMethod httpMethod, String uri, HttpHeaders headers) throws Exception {
         headers.add("Content-Type", "application/json");
         if (uri.contains(OAUTH_PATH)) {
-            String pair = settings.getLogin() + ":" + settings.getPassword();
+            String pair = settings.getString("login") + ":" + settings.getString("password");
             headers.add("Authorization", "Basic " + Base64.getEncoder().encodeToString(pair.getBytes(StandardCharsets.UTF_8)));
         } else {
             headers.add("Authorization", "Bearer " + bearer());
@@ -219,8 +219,8 @@ public class ZoomApiClient extends RestCommunicator implements ZoomApi {
         if (missing != null) {
             throw new FailedLoginException(missing);
         }
-        String url = String.format("%s://%s/%s?grant_type=account_credentials&account_id=%s", settings.getProtocol(),
-                settings.getZoomOAuthHostname(), OAUTH_PATH, settings.getAccountId());
+        String url = String.format("%s://%s/%s?grant_type=account_credentials&account_id=%s", settings.getString("protocol"),
+                settings.getString("zoomOAuthHostname"), OAUTH_PATH, settings.getString("accountId"));
         long issuedAt = System.currentTimeMillis();
         Authorization response;
         try {
@@ -235,7 +235,7 @@ public class ZoomApiClient extends RestCommunicator implements ZoomApi {
         }
         if (response == null || response.accessToken() == null || response.accessToken().isEmpty()) {
             throw new FailedLoginException(String.format("Failed to retrieve an OAuth access token for account with id %s. Please check client "
-                    + "data or OAuth application settings.", settings.getAccountId()));
+                    + "data or OAuth application settings.", settings.getString("accountId")));
         }
         token = AccessToken.issued(response.accessToken(), issuedAt, response.expiresIn() == null ? 3600 : response.expiresIn());
         state.write(ZoomAccountState.TOKEN, token);

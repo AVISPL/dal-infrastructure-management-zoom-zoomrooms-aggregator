@@ -199,6 +199,23 @@ class ZoomAccountPollerTest {
     }
 
     @Test
+    void poll_shouldRequestTheSettingsAndTheLiveMeeting_whenTheyAreSwitchedOn() {
+        settings = TestSettings.withCredentials("displayRoomSettings", "true", "displayAccountSettings", "true", "displayLiveMeetingDetails", "true");
+        zoom.answer("rooms/account_settings", "{\"zoom_rooms\":{\"upcoming_meeting_alert\":true}}")
+                .answer("rooms/" + roomA + "/settings", "{\"zoom_rooms\":{\"upcoming_meeting_alert\":true}}")
+                .answer("metrics/zoomrooms/" + roomA, "{\"live_meeting\":{\"host\":\"Room\"}}");
+        zoom.tellMetricsLimit(new MetricsLimit(9_000, 0L));
+
+        PollResult result = poller().poll(scope(roomA));
+
+        assertTrue(result.getErrors().isEmpty(), result.getErrors().toString());
+        assertEquals(2, zoom.count("rooms/account_settings"), "meeting and alert");
+        assertEquals(2, zoom.count("rooms/" + roomA + "/settings"), "meeting and alert");
+        assertEquals(1, zoom.count("metrics/zoomrooms/" + roomA));
+        assertEquals("true", result.getDevices().get(0).getProperties().get("RoomControlsMeetingSettings#UpcomingMeetingAlert"));
+    }
+
+    @Test
     void poll_shouldWriteEveryEntryForFiveCycles() {
         poller().poll(scope(roomA));
 

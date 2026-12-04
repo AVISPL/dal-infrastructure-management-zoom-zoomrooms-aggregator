@@ -45,7 +45,7 @@ public final class AggregatorStatisticsMapper {
             MetricsLimit metricsLimit, Duration cycle, Duration lastCycleDuration, int monitoredDevices) {
         Map<String, String> statistics = new HashMap<>();
         List<AdvancedControllableProperty> controls = new ArrayList<>();
-        if (settings.isDisplayAccountSettings()) {
+        if (settings.getBoolean("displayAccountSettings")) {
             applyAccountSettings(accountSettings.get("meeting"), "AccountMeetingSettings", statistics, controls);
             applyAccountSettings(accountSettings.get("alert"), "AccountAlertSettings", statistics, controls);
             ZoomMapping.dropUnsetControls(controls, statistics);
@@ -53,7 +53,7 @@ public final class AggregatorStatisticsMapper {
         statistics.put(PropertyNameConstants.ADAPTER_VERSION, ZoomMapping.version("mock.aggregator.version"));
         statistics.put(PropertyNameConstants.ADAPTER_BUILD_DATE, ZoomMapping.version("mock.aggregator.build.date"));
         statistics.put(PropertyNameConstants.MONITORING_CYCLE_INTERVAL, String.valueOf(Math.max(1, cycle.toMinutes())));
-        reportErrors(statistics, errors, settings.getMaxErrorCount());
+        reportErrors(statistics, errors, settings.getLong("maxErrorCount"));
         if (metricsLimit != null && metricsLimit.remaining() != null) {
             statistics.put("DashboardMetricsDailyRateLimitRemaining", String.valueOf(metricsLimit.remaining()));
         }

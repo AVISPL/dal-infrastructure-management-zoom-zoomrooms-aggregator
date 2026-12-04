@@ -137,7 +137,7 @@ public class ZoomAccountConnector {
             });
         }
         List<AggregatedDevice> devices = new ArrayList<>();
-        Parallel.run(settings.getExecutorServiceThreadCount(), tasks).forEach(devices::addAll);
+        Parallel.run(settings.getInt("executorServiceThreadCount"), tasks).forEach(devices::addAll);
         return devices;
     }
 }

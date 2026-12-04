@@ -142,7 +142,7 @@ class RoomMapperTest {
     void map_shouldWarnInsteadOfLiveMeetingDetails_whenTheMetricsBudgetIsBelowTheThreshold() throws Exception {
         settings = TestSettings.of("displayLiveMeetingDetails", "true");
         RoomData data = new RoomData(room("InMeeting"), 1_000L).metric(metric("In Meeting", null), 2_000L)
-                .metricsLimit(new MetricsLimit((int) settings.getLiveMeetingDetailsDailyRequestRateThreshold() - 1, 0L));
+                .metricsLimit(new MetricsLimit(settings.getInt("liveMeetingDetailsDailyRequestRateThreshold") - 1, 0L));
 
         Map<String, String> properties = new RoomMapper(settings).map(data).get(0).device().getProperties();
 

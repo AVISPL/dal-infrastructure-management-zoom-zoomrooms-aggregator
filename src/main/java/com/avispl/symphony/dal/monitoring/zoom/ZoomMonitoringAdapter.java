@@ -48,9 +48,6 @@ public class ZoomMonitoringAdapter implements MonitoringAdapter, AccountPoller, 
         return ConnectionSettings.descriptors();
     }
 
-    /**
-     * @throws IllegalArgumentException for a setting that does not parse
-     */
     @Override
     public void open(AdapterSettings values, MapCacheRepository<String, String> accountCache) throws Exception {
         settings = new ConnectionSettings(values);

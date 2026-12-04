@@ -5,6 +5,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import com.avispl.symphony.dal.monitoring.zoom.ConnectionSettings;
 import com.avispl.symphony.dal.monitoring.zoom.api.ZoomApi;
@@ -48,7 +49,7 @@ public final class RoomsQuery {
      * Every entry of {@code rooms/{roomId}/devices}.
      */
     public static ArrayNode devices(ConnectionSettings settings, ZoomApi api, String roomId) throws Exception {
-        return api.getAll("rooms/" + roomId + "/devices?page_size=" + settings.getRoomRequestPageSize(), "devices");
+        return api.getAll("rooms/" + roomId + "/devices?page_size=" + settings.getLong("roomRequestPageSize"), "devices");
     }
 
     /**
@@ -56,14 +57,15 @@ public final class RoomsQuery {
      */
     private static List<String> locationIds(ConnectionSettings settings, ZoomApi api) throws Exception {
         List<String> ids = new ArrayList<>();
-        if (settings.locationNames().isEmpty()) {
+        Set<String> locationNames = settings.getSet("zoomRoomLocations");
+        if (locationNames.isEmpty()) {
             ids.add(null);
             return ids;
         }
-        for (JsonNode location : api.getAll("rooms/locations?page_size=" + settings.getLocationRequestPageSize(), "locations")) {
+        for (JsonNode location : api.getAll("rooms/locations?page_size=" + settings.getLong("locationRequestPageSize"), "locations")) {
             Map<String, String> properties = new HashMap<>();
             ZoomMapping.processor().applyProperties(properties, location, "RoomLocation");
-            if (settings.locationNames().contains(properties.get(PropertyNameConstants.LOCATION_NAME))) {
+            if (locationNames.contains(properties.get(PropertyNameConstants.LOCATION_NAME))) {
                 ids.add(properties.get(PropertyNameConstants.LOCATION_ID));
             }
         }
@@ -71,9 +73,10 @@ public final class RoomsQuery {
     }
 
     private static String roomsPath(ConnectionSettings settings, String locationId) {
-        StringBuilder path = new StringBuilder("rooms?page_size=").append(settings.getRoomRequestPageSize());
-        if (settings.getZoomRoomTypes() != null) {
-            path.append("&type=").append(settings.getZoomRoomTypes());
+        StringBuilder path = new StringBuilder("rooms?page_size=").append(settings.getLong("roomRequestPageSize"));
+        String roomTypes = settings.getString("zoomRoomTypes");
+        if (roomTypes != null) {
+            path.append("&type=").append(roomTypes);
         }
         if (locationId != null) {
             path.append("&location_id=").append(locationId);

@@ -3,7 +3,6 @@ package com.avispl.symphony.dal.monitoring.zoom;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.Collections;
@@ -24,27 +23,16 @@ import com.avispl.symphony.api.dal.dto.control.ControllableProperty;
  */
 class ZoomMonitoringAdapterTest {
 
-    private static final AdapterSettings NO_SETTINGS = new AdapterSettings(null);
+    private static final AdapterSettings NO_SETTINGS = new AdapterSettings(ConnectionSettings.descriptors(), null);
 
     @Test
     void open_shouldApplyTheSettings() throws Exception {
         try (ZoomMonitoringAdapter adapter = new ZoomMonitoringAdapter()) {
-            adapter.open(new AdapterSettings(Collections.singletonMap("accountId", UUID.randomUUID().toString())),
+            adapter.open(new AdapterSettings(ConnectionSettings.descriptors(), Collections.singletonMap("accountId", UUID.randomUUID().toString())),
                     new InMemoryMapCacheRepository());
 
             assertTrue(adapter.connect().getErrors().get("LoginError").contains("clientId"));
         }
-    }
-
-    @Test
-    void open_shouldRefuseNamingTheSetting_whenItIsNotANumber() {
-        ZoomMonitoringAdapter adapter = new ZoomMonitoringAdapter();
-        AdapterSettings settings = new AdapterSettings(Collections.singletonMap("port", "https"));
-
-        IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
-                () -> adapter.open(settings, new InMemoryMapCacheRepository()));
-
-        assertTrue(error.getMessage().contains("port"), error.getMessage());
     }
 
     @Test

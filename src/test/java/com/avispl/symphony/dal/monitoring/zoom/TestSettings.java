@@ -29,7 +29,7 @@ public final class TestSettings {
         for (int i = 0; i < pairs.length; i += 2) {
             values.put(pairs[i], pairs[i + 1]);
         }
-        return new ConnectionSettings(new AdapterSettings(values));
+        return new ConnectionSettings(new AdapterSettings(ConnectionSettings.descriptors(), values));
     }
 
     /**

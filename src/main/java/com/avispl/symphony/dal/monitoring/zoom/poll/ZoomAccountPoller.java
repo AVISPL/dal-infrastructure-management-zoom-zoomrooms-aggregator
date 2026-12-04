@@ -120,7 +120,7 @@ public class ZoomAccountPoller {
      * The rooms list, requested when due: filtered by the location names (matched whole) and the room types.
      */
     private CachedResponse refreshRooms(Map<String, String> errors) throws Exception {
-        return refresh(ZoomAccountState.ROOMS, settings.getDeviceMetaDataRetrievalTimeout(), () -> RoomsQuery.list(settings, api),
+        return refresh(ZoomAccountState.ROOMS, settings.getLong("deviceMetaDataRetrievalTimeout"), () -> RoomsQuery.list(settings, api),
                 e -> errors.put(PropertyNameConstants.ROOMS_LIST_RETRIEVAL_ERROR_KEY, settings.limitError(e.getMessage())));
     }
 
@@ -136,8 +136,8 @@ public class ZoomAccountPoller {
             return state.read(ZoomAccountState.METRICS, CachedResponse.class);
         }
         try {
-            return refresh(ZoomAccountState.METRICS, settings.getMetricsRetrievalTimeout(),
-                    () -> api.getAll("metrics/zoomrooms?page_size=" + settings.getRoomMetricsPageSize(), "zoom_rooms"), e -> {
+            return refresh(ZoomAccountState.METRICS, settings.getLong("metricsRetrievalTimeout"),
+                    () -> api.getAll("metrics/zoomrooms?page_size=" + settings.getLong("roomMetricsPageSize"), "zoom_rooms"), e -> {
                         if (!(e instanceof CommandFailureException failure) || failure.getStatusCode() != 429) {
                             errors.put(PropertyNameConstants.ROOMS_METRICS_RETRIEVAL_ERROR_KEY, settings.limitError(e.getMessage()));
                         }
@@ -154,13 +154,13 @@ public class ZoomAccountPoller {
      * The account meeting and alert settings, each requested when due, with the rooms list's cooldown.
      */
     private Map<String, CachedResponse> refreshAccountSettings(Map<String, String> errors) throws Exception {
-        if (!settings.isDisplayAccountSettings()) {
+        if (!settings.getBoolean("displayAccountSettings")) {
             return Map.of();
         }
         Map<String, CachedResponse> responses = new HashMap<>();
         List<String> failures = new ArrayList<>();
         for (String type : List.of("meeting", "alert")) {
-            CachedResponse response = refresh(ZoomAccountState.account(type), settings.getDeviceMetaDataRetrievalTimeout(),
+            CachedResponse response = refresh(ZoomAccountState.account(type), settings.getLong("deviceMetaDataRetrievalTimeout"),
                     () -> api.get("rooms/account_settings?setting_type=" + type),
                     e -> failures.add(type + ": " + settings.limitError(e.getMessage())));
             if (response != null) {
@@ -203,30 +203,30 @@ public class ZoomAccountPoller {
             refreshRoomGroups(roomId, data, errors);
             return null;
         }));
-        Parallel.run(settings.getExecutorServiceThreadCount(), tasks);
+        Parallel.run(settings.getInt("executorServiceThreadCount"), tasks);
     }
 
     private void refreshRoomGroups(String roomId, RoomData data, Map<String, String> errors) throws Exception {
         List<String> failures = new ArrayList<>();
         String userId = data.room().path("id").asText();
         if (settings.collectsUserDetails()) {
-            data.user(refreshGroup(roomId, ZoomAccountState.USER, settings.getRoomUserDetailsRetrievalTimeout(), failures,
+            data.user(refreshGroup(roomId, ZoomAccountState.USER, settings.getLong("roomUserDetailsRetrievalTimeout"), failures,
                     () -> api.get("users/" + userId)));
         }
         if (settings.collectsRoomDevices()) {
-            data.devices(refreshGroup(roomId, ZoomAccountState.DEVICES, settings.getRoomDevicesRetrievalTimeout(), failures,
+            data.devices(refreshGroup(roomId, ZoomAccountState.DEVICES, settings.getLong("roomDevicesRetrievalTimeout"), failures,
                     () -> RoomsQuery.devices(settings, api, roomId)));
         }
         if (settings.collectsRoomSettings()) {
-            data.settings(refreshGroup(roomId, ZoomAccountState.SETTINGS, settings.getRoomSettingsRetrievalTimeout(), failures, () -> {
+            data.settings(refreshGroup(roomId, ZoomAccountState.SETTINGS, settings.getLong("roomSettingsRetrievalTimeout"), failures, () -> {
                 ObjectNode body = JsonNodeFactory.instance.objectNode();
                 body.set("meeting", api.get("rooms/" + roomId + "/settings?setting_type=meeting"));
                 body.set("alert", api.get("rooms/" + roomId + "/settings?setting_type=alert"));
                 return body;
             }));
         }
-        if (settings.isDisplayLiveMeetingDetails() && mapper.inMeeting(data) && liveMeetingAllowed(data.metricsLimit())) {
-            data.live(refreshGroup(roomId, ZoomAccountState.LIVE, settings.getLiveMeetingDetailsRetrievalTimeout(), failures, () -> {
+        if (settings.getBoolean("displayLiveMeetingDetails") && mapper.inMeeting(data) && liveMeetingAllowed(data.metricsLimit())) {
+            data.live(refreshGroup(roomId, ZoomAccountState.LIVE, settings.getLong("liveMeetingDetailsRetrievalTimeout"), failures, () -> {
                 try {
                     return api.get("metrics/zoomrooms/" + roomId);
                 } catch (CommandFailureException e) {
@@ -244,7 +244,7 @@ public class ZoomAccountPoller {
     }
 
     private boolean liveMeetingAllowed(MetricsLimit limit) {
-        return limit != null && limit.leaves(settings.getLiveMeetingDetailsDailyRequestRateThreshold())
+        return limit != null && limit.leaves(settings.getLong("liveMeetingDetailsDailyRequestRateThreshold"))
                 && !limit.isBlocked(System.currentTimeMillis());
     }
 

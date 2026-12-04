@@ -3,10 +3,7 @@ package com.avispl.symphony.dal.monitoring.zoom;
 
 import java.time.Duration;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
-import java.util.function.Function;
-import java.util.stream.Collectors;
 
 import com.avispl.symphony.api.dal.cloud.AdapterSettings;
 import com.avispl.symphony.api.dal.cloud.SettingDescriptor;
@@ -15,9 +12,10 @@ import com.avispl.symphony.api.dal.cloud.SettingDescriptor.Type;
 /**
  * ConnectionSettings
  * <p>
- * The settings of one Zoom account connection. A setting is declared once, in {@link #descriptors()}: the form the host shows, the
- * default of a missing value and the lower bound a value is raised to all come from its descriptor. Same names, meanings and lower
- * bounds as the CommProxy adapter; the cooldowns default longer, because the host polls about once a minute.
+ * The Zoom connection's form and what Zoom's settings mean together. {@link #descriptors()} is the form the host shows; a value is read
+ * by its setting's name ({@link #getLong}, {@link #getBoolean}…), with the default and the bounds of its descriptor, as
+ * {@link AdapterSettings} gives it. What takes more than one setting to answer has a method here. Same names, meanings and lower bounds
+ * as the CommProxy adapter; the cooldowns default longer, because the host polls about once a minute.
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
@@ -78,28 +76,12 @@ public final class ConnectionSettings {
             SettingDescriptor.builder("zoomRoomTypes", "Only these room types").hint("Comma-separated; empty = all.").advanced().build(),
             SettingDescriptor.builder("zoomOAuthHostname", "Zoom OAuth host").defaultValue("zoom.us").endpoint().advanced().build());
 
-    private static final Map<String, SettingDescriptor> BY_NAME = DESCRIPTORS.stream()
-            .collect(Collectors.toMap(SettingDescriptor::getName, Function.identity()));
-
     private final AdapterSettings values;
     private final Set<String> excludedGroups;
-    private final Set<String> locationNames;
 
-    /**
-     * @param values the host's values; a missing one keeps its described default
-     * @throws IllegalArgumentException if a number or a flag does not parse; the message names the setting
-     */
     public ConnectionSettings(AdapterSettings values) {
         this.values = values;
         this.excludedGroups = values.getSet("excludePropertyGroups");
-        this.locationNames = values.getSet("zoomRoomLocations");
-        for (SettingDescriptor setting : DESCRIPTORS) {
-            if (setting.getType() == Type.INT) {
-                number(setting.getName());
-            } else if (setting.getType() == Type.BOOL) {
-                flag(setting.getName());
-            }
-        }
     }
 
     /**
@@ -118,92 +100,35 @@ public final class ConnectionSettings {
         return SettingDescriptor.builder(name, label).type(Type.INT).min(min).defaultValue(String.valueOf(defaultValue)).advanced();
     }
 
-    /**
-     * What makes the connection unusable before any request, {@code null} when nothing does.
-     */
-    public String missingCredentials() {
-        if (getAccountId() == null) {
-            return "Unable to log in using OAuth: no accountId provided";
-        }
-        if (getLogin() == null) {
-            return "Unable to log in using OAuth: no clientId provided";
-        }
-        if (getPassword() == null) {
-            return "Unable to log in using OAuth: no clientSecret provided";
-        }
-        return null;
+    public String getString(String name) {
+        return values.getString(name);
     }
 
-    /**
-     * Cuts an error message to {@code maxErrorLength}, with "..." when cut; "N/A" for none.
-     */
-    public String limitError(String message) {
-        if (message == null) {
-            return "N/A";
-        }
-        int maxLength = (int) number("maxErrorLength");
-        return message.length() > maxLength ? message.substring(0, maxLength) + "..." : message;
+    public long getLong(String name) {
+        return values.getLong(name);
     }
 
-    public String getHost() {
-        return text("host");
+    public int getInt(String name) {
+        return values.getInt(name);
     }
 
-    public int getPort() {
-        return (int) number("port");
+    public boolean getBoolean(String name) {
+        return values.getBoolean(name);
     }
 
-    public String getProtocol() {
-        return text("protocol");
-    }
-
-    /**
-     * The OAuth app's client id.
-     */
-    public String getLogin() {
-        return text("login");
-    }
-
-    /**
-     * The OAuth app's client secret.
-     */
-    public String getPassword() {
-        return text("password");
-    }
-
-    public String getAccountId() {
-        return text("accountId");
-    }
-
-    public String getZoomOAuthHostname() {
-        return text("zoomOAuthHostname");
-    }
-
-    public String getWebhookSecretToken() {
-        return text("webhookSecretToken");
+    public Set<String> getSet(String name) {
+        return values.getSet(name);
     }
 
     public boolean isIncludeRoomsMetrics() {
-        return flag("includeRoomsMetrics");
+        return getBoolean("includeRoomsMetrics");
     }
 
     /**
      * Whether the room devices are reported as devices of their own.
      */
     public boolean isIncludeRoomDevices() {
-        return flag("includeRoomDevices");
-    }
-
-    public boolean isIncludeRoomDevicesInCalls() {
-        return flag("includeRoomDevicesInCalls");
-    }
-
-    public boolean isDisplayLiveMeetingDetails() {
-        return flag("displayLiveMeetingDetails");
-    }
-
-    public boolean isDisplayAccountSettings() {
-        return flag("displayAccountSettings");
+        return getBoolean("includeRoomDevices");
     }
 
     /**
@@ -231,95 +156,33 @@ public final class ConnectionSettings {
      * Whether a room's meeting and alert settings are requested and shown, with their controls.
      */
     public boolean collectsRoomSettings() {
-        return flag("displayRoomSettings") && !excludedGroups.contains(CONTROL_SETTINGS_GROUP);
+        return getBoolean("displayRoomSettings") && !excludedGroups.contains(CONTROL_SETTINGS_GROUP);
     }
 
     /**
-     * The location names to filter the rooms by, each matched whole; empty for every room.
+     * What makes the connection unusable before any request, {@code null} when nothing does.
      */
-    public Set<String> locationNames() {
-        return locationNames;
+    public String missingCredentials() {
+        if (getString("accountId") == null) {
+            return "Unable to log in using OAuth: no accountId provided";
+        }
+        if (getString("login") == null) {
+            return "Unable to log in using OAuth: no clientId provided";
+        }
+        if (getString("password") == null) {
+            return "Unable to log in using OAuth: no clientSecret provided";
+        }
+        return null;
     }
 
     /**
-     * The room types to filter the rooms by, as Zoom's {@code type} parameter takes them; {@code null} for every type.
+     * Cuts an error message to {@code maxErrorLength}, with "..." when cut; "N/A" for none.
      */
-    public String getZoomRoomTypes() {
-        return text("zoomRoomTypes");
-    }
-
-    /**
-     * The page size of the rooms list and of the room devices.
-     */
-    public long getRoomRequestPageSize() {
-        return number("roomRequestPageSize");
-    }
-
-    public long getRoomMetricsPageSize() {
-        return number("roomMetricsPageSize");
-    }
-
-    public long getLocationRequestPageSize() {
-        return number("locationRequestPageSize");
-    }
-
-    public long getLiveMeetingDetailsDailyRequestRateThreshold() {
-        return number("liveMeetingDetailsDailyRequestRateThreshold");
-    }
-
-    /**
-     * The cooldown of the rooms list and the account settings, millis.
-     */
-    public long getDeviceMetaDataRetrievalTimeout() {
-        return number("deviceMetaDataRetrievalTimeout");
-    }
-
-    public long getMetricsRetrievalTimeout() {
-        return number("metricsRetrievalTimeout");
-    }
-
-    public long getLiveMeetingDetailsRetrievalTimeout() {
-        return number("liveMeetingDetailsRetrievalTimeout");
-    }
-
-    public long getRoomUserDetailsRetrievalTimeout() {
-        return number("roomUserDetailsRetrievalTimeout");
-    }
-
-    public long getRoomSettingsRetrievalTimeout() {
-        return number("roomSettingsRetrievalTimeout");
-    }
-
-    public long getRoomDevicesRetrievalTimeout() {
-        return number("roomDevicesRetrievalTimeout");
-    }
-
-    /**
-     * Parallel room requests of one poll.
-     */
-    public int getExecutorServiceThreadCount() {
-        return (int) number("executorServiceThreadCount");
-    }
-
-    /**
-     * Errors listed in the aggregator's Errors group.
-     */
-    public long getMaxErrorCount() {
-        return number("maxErrorCount");
-    }
-
-    private String text(String name) {
-        return values.getString(name, BY_NAME.get(name).getDefaultValue());
-    }
-
-    private boolean flag(String name) {
-        return values.getBoolean(name, Boolean.parseBoolean(BY_NAME.get(name).getDefaultValue()));
-    }
-
-    /** The value, or the described default; raised to the described minimum. */
-    private long number(String name) {
-        SettingDescriptor setting = BY_NAME.get(name);
-        long value = values.getLong(name, Long.parseLong(setting.getDefaultValue()));
-        return setting.getMin() == null ? value : Math.max(setting.getMin(), value);
+    public String limitError(String message) {
+        if (message == null) {
+            return "N/A";
+        }
+        int maxLength = getInt("maxErrorLength");
+        return message.length() > maxLength ? message.substring(0, maxLength) + "..." : message;
     }
 }

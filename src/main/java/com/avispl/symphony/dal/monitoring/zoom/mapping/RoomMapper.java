@@ -162,12 +162,13 @@ public final class RoomMapper {
     }
 
     private void applyLiveMeeting(RoomData data, Map<String, String> properties, Map<String, Long> times) {
-        if (!settings.isDisplayLiveMeetingDetails()) {
+        if (!settings.getBoolean("displayLiveMeetingDetails")) {
             return;
         }
-        if (data.metricsLimit == null || !data.metricsLimit.leaves(settings.getLiveMeetingDetailsDailyRequestRateThreshold())) {
+        long threshold = settings.getLong("liveMeetingDetailsDailyRequestRateThreshold");
+        if (data.metricsLimit == null || !data.metricsLimit.leaves(threshold)) {
             properties.put(PropertyNameConstants.LIVE_MEETING_GROUP_WARNING, String.format("Daily request rate threshold of %s for the Meeting "
-                    + "Dashboard API was reached.", settings.getLiveMeetingDetailsDailyRequestRateThreshold()));
+                    + "Dashboard API was reached.", threshold));
             return;
         }
         if (data.live != null && data.live.body() != null && data.live.body().has("live_meeting")) {
@@ -272,7 +273,7 @@ public final class RoomMapper {
         Map<String, Long> times = new HashMap<>();
         device.getProperties().keySet().forEach(key -> times.put(key, at));
         times.put(MappedDevice.ONLINE, at);
-        if (settings.isIncludeRoomDevicesInCalls() && room.getMonitoredStatistics() != null) {
+        if (settings.getBoolean("includeRoomDevicesInCalls") && room.getMonitoredStatistics() != null) {
             device.setMonitoredStatistics(new ArrayList<>(room.getMonitoredStatistics()));
             Long inCallAt = roomTimes.get(MappedDevice.IN_CALL);
             if (inCallAt != null) {
