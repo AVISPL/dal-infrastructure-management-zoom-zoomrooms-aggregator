@@ -54,18 +54,18 @@ Aggregated Devices (including Zoom Rooms and Zoom Room Devices, includeRoomDevic
 | Metrics | Only if metrics is enabled, since it relies on a limited Metrics API (https://developers.zoom.us/docs/api/rate-limits/) -> peripherals status, uptime, conference status, account details |
 
 ## Troubleshooting 
-** Login Error **
-- Check your Server-to-Server OAuth application configuration, make sure it's active match the requirements
-- Make sure Symphony Zoom Rooms Aggregator Device is configured properly - http secure management interface, clientId/clientSecret/accountId are correct 
+The errors of the last poll are on the connection's status and in the aggregator's `Errors` group.
 
-** API Error **
-- Check the API error description
-- If it mentions any configuration mismatches, make sure to provide proper values and configuration property data formats (API/OAuth domain, property groups names, timeout limits, etc.)
+** LoginError **
+- Check your Server-to-Server OAuth application: it must be active and have the scopes listed above
+- Check the connection's account ID, client ID and client secret
 
-** Link Error/Ping Timeout ** 
-- Make sure your Cloud Connector can reach the configured zoom api hostname
-- Check Ping Protocol in Symphony Zoom Rooms Aggregator Device configuration
-- Try switching between ICMP/TCP modes, since certain protocols may be unavailable on remote and/or blocked by your proxy settings
+** ZoomApiUnreachable **
+- The service cannot reach the Zoom API host or the Zoom OAuth host of the connection: check both hosts in the connection form and the network between the service and Zoom
+
+** ZoomRoomsListRetrievalError, ZoomRoomsMetricsRetrievalError, AccountSettingsRetrievalError, an error keyed by a room id **
+- Read the error text: it is Zoom's own answer
+- A missing scope, a location or a room type Zoom does not know, and a spent Dashboard API limit are the usual causes
 
 If none of the recommended steps help, please enter an SOS ticket at {https://avi-spl.atlassian.net/servicedesk/customer/portals}
 
