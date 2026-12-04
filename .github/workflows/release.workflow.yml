@@ -19,7 +19,7 @@ jobs:
       uses: actions/setup-java@v4
       with:
         distribution: adopt
-        java-version: 17
+        java-version: 27
         overwrite-settings: false
     - id: date
       run: echo "date=$(date +'%y%m%d' | cut -c 2-)" >> $GITHUB_OUTPUT
@@ -44,7 +44,7 @@ jobs:
       uses: actions/setup-java@v4
       with:
         distribution: adopt
-        java-version: 17
+        java-version: 27
         overwrite-settings: false
     - name: Version set
       run: mvn versions:set versions:commit -DnewVersion=${{ needs.versiongenerate.outputs.version }}
@@ -53,7 +53,7 @@ jobs:
     - name: PMD check
       run: mvn pmd:check
     - id: getfilename
-      run: echo "file=$(ls target/symphony-dal-communicator-aggregator-zoom-rooms-${{ needs.versiongenerate.outputs.version }}.jar)" >> $GITHUB_OUTPUT
+      run: echo "file=$(ls target/dal-monitoring-zoom-aggregator-${{ needs.versiongenerate.outputs.version }}.jar)" >> $GITHUB_OUTPUT
     - uses: actions/upload-artifact@v4
       with:
         name: ZoomRoomsAggregator

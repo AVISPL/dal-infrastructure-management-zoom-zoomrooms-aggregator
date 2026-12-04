@@ -18,7 +18,7 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: adopt
-          java-version: 17
+          java-version: 27
           overwrite-settings: false
       - name: Get short commit hash
         id: shortrev
@@ -67,7 +67,7 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: adopt
-          java-version: 17
+          java-version: 27
           overwrite-settings: false
 
       - name: Version set
@@ -81,10 +81,10 @@ jobs:
 
       - name: Get .jar file path
         id: getfilename
-        run: echo "file=$(ls target/symphony-dal-communicator-aggregator-zoom-rooms-${{ needs.prep.outputs.ver }}.jar)" >> $GITHUB_OUTPUT
+        run: echo "file=$(ls target/dal-monitoring-zoom-aggregator-${{ needs.prep.outputs.ver }}.jar)" >> $GITHUB_OUTPUT
 
       - name: Rename .jar file
-        run: mv ${{ steps.getfilename.outputs.file }} target/symphony-dal-communicator-aggregator-zoom-rooms-${{ needs.prep.outputs.ver }}-${{ needs.prep.outputs.date }}-${{ needs.prep.outputs.rev }}.jar
+        run: mv ${{ steps.getfilename.outputs.file }} target/dal-monitoring-zoom-aggregator-${{ needs.prep.outputs.ver }}-${{ needs.prep.outputs.date }}-${{ needs.prep.outputs.rev }}.jar
 
 
       - name: Install GitHub CLI
@@ -100,4 +100,4 @@ jobs:
           gh release create "v${{ needs.prep.outputs.ver }}.${{ needs.prep.outputs.date }}.${{ needs.prep.outputs.rev }}" \
           -t "Release ${{ needs.prep.outputs.ver }}.${{ needs.prep.outputs.date }}.${{ needs.prep.outputs.rev }}" \
           -n "Release ${{ needs.prep.outputs.ver }}" \
-          target/symphony-dal-communicator-aggregator-zoom-rooms-${{ needs.prep.outputs.ver }}-${{ needs.prep.outputs.date }}-${{ needs.prep.outputs.rev }}.jar
+          target/dal-monitoring-zoom-aggregator-${{ needs.prep.outputs.ver }}-${{ needs.prep.outputs.date }}-${{ needs.prep.outputs.rev }}.jar

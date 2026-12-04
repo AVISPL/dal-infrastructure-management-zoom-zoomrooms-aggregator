@@ -1,0 +1,74 @@
+/* Copyright (c) 2026 AVI-SPL Inc. All Rights Reserved. */
+package com.avispl.symphony.dal.monitoring.zoom.poll;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+import com.avispl.symphony.dal.monitoring.zoom.mapping.PropertyNameConstants;
+import com.avispl.symphony.dal.monitoring.zoom.ZoomSettings;
+import com.avispl.symphony.dal.monitoring.zoom.api.ZoomApi;
+import com.avispl.symphony.dal.monitoring.zoom.mapping.ZoomMapping;
+import com.fasterxml.jackson.databind.JsonNode;
+
+/**
+ * RoomsQuery
+ * <p>
+ * The account's rooms as Zoom lists them, with the configured filters: location names (each matched whole; none found means no rooms)
+ * and room types.
+ *
+ * @author Mykola.Matsishin / Symphony Dev Team<br>
+ * Created on 2026-12-04
+ * @since 1.2.10
+ */
+public final class RoomsQuery {
+
+    private RoomsQuery() {
+    }
+
+    /**
+     * Every room entry of {@code rooms}, in Zoom's order.
+     */
+    public static List<JsonNode> list(ZoomSettings settings, ZoomApi api) throws Exception {
+        List<JsonNode> rooms = new ArrayList<>();
+        for (String location : locationIds(settings, api)) {
+            for (JsonNode room : api.getAll(roomsPath(settings, location), "rooms")) {
+                if (room.hasNonNull("room_id")) {
+                    rooms.add(room);
+                }
+            }
+        }
+        return rooms;
+    }
+
+    /**
+     * The location ids to list rooms by: {@code null} alone for every room.
+     */
+    private static List<String> locationIds(ZoomSettings settings, ZoomApi api) throws Exception {
+        List<String> ids = new ArrayList<>();
+        if (settings.locationNames().isEmpty()) {
+            ids.add(null);
+            return ids;
+        }
+        for (JsonNode location : api.getAll("rooms/locations?page_size=" + settings.getLocationRequestPageSize(), "locations")) {
+            Map<String, String> properties = new HashMap<>();
+            ZoomMapping.processor().applyProperties(properties, location, "RoomLocation");
+            if (settings.locationNames().contains(properties.get(PropertyNameConstants.LOCATION_NAME))) {
+                ids.add(properties.get(PropertyNameConstants.LOCATION_ID));
+            }
+        }
+        return ids;
+    }
+
+    private static String roomsPath(ZoomSettings settings, String locationId) {
+        StringBuilder path = new StringBuilder("rooms?page_size=").append(settings.getRoomRequestPageSize());
+        if (settings.getZoomRoomTypes() != null) {
+            path.append("&type=").append(settings.getZoomRoomTypes());
+        }
+        if (locationId != null) {
+            path.append("&location_id=").append(locationId);
+        }
+        return path.toString();
+    }
+}

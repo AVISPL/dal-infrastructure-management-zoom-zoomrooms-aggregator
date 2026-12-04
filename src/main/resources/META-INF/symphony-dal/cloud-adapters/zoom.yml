@@ -1,8 +1,6 @@
-# How the Symphony cloud adapter service hosts this adapter (ignored by CommProxy). File name = adapter type key.
-class-name: com.avispl.symphony.dal.communicator.aggregator.ZoomRoomsAggregatorCommunicator
+# How the Symphony cloud adapter service hosts this adapter. File name = adapter type key.
+class-name: com.avispl.symphony.dal.monitoring.zoom.ZoomMonitoringAdapter
 display-name: Zoom Rooms
-# parallel requests of one connection at most; the host grows to it when cycles miss their deadline. ~15-20 req/s, under the Light/Medium limits
-max-parallel-requests: 10
 # no room-property: each aggregated device is a Zoom Room, its name is the device name
 webhook-watch: [inCall]   # Zoom webhooks report meetings (inCall), not online
 setup-steps:
@@ -74,7 +72,99 @@ settings:
   liveMeetingDetailsDailyRequestRateThreshold:
     label: Daily limit for live meeting details requests
     type: int
+    min: 5000
+    default: "5000"
+    hint: "Live meeting details stop while fewer dashboard requests than this remain for the day."
+    group: advanced
+  displayRoomSettings:
+    label: Room settings (meeting and alert, with controls)
+    type: bool
+    default: "false"
+    group: advanced
+  displayAccountSettings:
+    label: Account settings (meeting and alert, with controls)
+    type: bool
+    default: "false"
+    group: advanced
+  excludePropertyGroups:
+    label: Leave out room property groups
+    hint: "Comma-separated: RoomUserDetails, RoomControlSettings, RoomDevices."
+    group: advanced
+  deviceMetaDataRetrievalTimeout:
+    label: Rooms list and account settings refresh, ms
+    type: int
+    min: 30000
+    default: "300000"
+    group: advanced
+  metricsRetrievalTimeout:
+    label: Room metrics refresh, ms
+    type: int
+    min: 30000
+    default: "60000"
+    group: advanced
+  liveMeetingDetailsRetrievalTimeout:
+    label: Live meeting details refresh, ms
+    type: int
     min: 0
+    default: "60000"
+    group: advanced
+  roomUserDetailsRetrievalTimeout:
+    label: Room user details refresh, ms
+    type: int
+    min: 30000
+    default: "3600000"
+    group: advanced
+  roomSettingsRetrievalTimeout:
+    label: Room settings refresh, ms
+    type: int
+    min: 30000
+    default: "3600000"
+    group: advanced
+  roomDevicesRetrievalTimeout:
+    label: Room devices refresh, ms
+    type: int
+    min: 30000
+    default: "600000"
+    group: advanced
+  roomRequestPageSize:
+    label: Rooms and room devices page size
+    type: int
+    min: 1
+    max: 300
+    default: "300"
+    group: advanced
+  roomMetricsPageSize:
+    label: Room metrics page size
+    type: int
+    min: 1
+    max: 300
+    default: "300"
+    group: advanced
+  locationRequestPageSize:
+    label: Locations page size
+    type: int
+    min: 1
+    max: 300
+    default: "300"
+    group: advanced
+  executorServiceThreadCount:
+    label: Parallel room requests
+    type: int
+    min: 1
+    default: "8"
+    hint: "Zoom allows about 20 requests a second on the Light and Medium limits."
+    group: advanced
+  maxErrorLength:
+    label: Longest error shown
+    type: int
+    min: 1
+    default: "300"
+    group: advanced
+  maxErrorCount:
+    label: Errors listed on the aggregator
+    type: int
+    min: 0
+    default: "10"
     group: advanced
   zoomRoomLocations:
     label: Only rooms in these locations
