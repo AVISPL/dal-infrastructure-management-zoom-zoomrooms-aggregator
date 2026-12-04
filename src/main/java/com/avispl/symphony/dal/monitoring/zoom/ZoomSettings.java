@@ -5,15 +5,20 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
+
+import com.avispl.symphony.api.dal.cloud.AdapterSettings;
+import com.avispl.symphony.api.dal.cloud.SettingDescriptor;
+import com.avispl.symphony.api.dal.cloud.SettingDescriptor.Type;
 
 /**
  * ZoomSettings
  * <p>
- * The settings of one Zoom account connection, as JavaBean properties: the host sets them by name (the names {@code zoom.yml} lists)
- * before {@code open}. Same names, meanings and lower bounds as the CommProxy adapter; the cooldowns default longer, because the host
- * polls about once a minute.
+ * The settings of one Zoom account connection. {@link #descriptors()} is the connection form the host shows, {@link #from} reads the
+ * values the host passes back. Same names, meanings and lower bounds as the CommProxy adapter; the cooldowns default longer, because the
+ * host polls about once a minute.
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
@@ -57,6 +62,112 @@ public class ZoomSettings {
     private int executorServiceThreadCount = 8;
     private int maxErrorLength = 300;
     private int maxErrorCount = 10;
+
+    /** The defaults the form prefills: those of a fresh object, so the form and {@link #from} never disagree. */
+    private static final ZoomSettings DEFAULTS = new ZoomSettings();
+
+    private static final List<SettingDescriptor> DESCRIPTORS = List.of(
+            SettingDescriptor.builder("accountId", "Zoom account ID").required()
+                    .hint("Server-to-Server OAuth app \u2192 App credentials \u2192 Account ID.").build(),
+            SettingDescriptor.builder("login", "Client ID").required().build(),
+            SettingDescriptor.builder("password", "Client secret").type(Type.SECRET).required().build(),
+            SettingDescriptor.builder("webhookSecretToken", "Webhook secret token").type(Type.SECRET).required()
+                    .hint("Event Subscription \u2192 Secret Token. Zoom signs every webhook with it; unsigned requests are refused.").build(),
+            SettingDescriptor.builder("host", "Zoom API host").required().defaultValue(DEFAULTS.host).endpoint().build(),
+            SettingDescriptor.builder("protocol", "Protocol").type(Type.ENUM).options("https", "http").required()
+                    .defaultValue(DEFAULTS.protocol).endpoint().advanced().build(),
+            SettingDescriptor.builder("port", "Port").type(Type.INT).min(1).max(65535).required().defaultValue(String.valueOf(DEFAULTS.port))
+                    .endpoint().advanced().build(),
+            bool("includeRoomsMetrics", "Room metrics (status, camera, microphone)", DEFAULTS.includeRoomsMetrics)
+                    .hint("Uses Zoom's dashboard API; turn off to save its daily limit and rely on webhooks for meetings.").build(),
+            bool("includeRoomDevices", "Room devices (controllers, scheduling displays)", DEFAULTS.includeRoomDevices)
+                    .hint("Devices of the rooms that are in Symphony: add the room first, then Discover devices offers its devices.").build(),
+            bool("includeRoomDevicesInCalls", "Room devices follow the room's in-call status", DEFAULTS.includeRoomDevicesInCalls).advanced().build(),
+            bool("displayLiveMeetingDetails", "Live meeting details", DEFAULTS.displayLiveMeetingDetails).advanced().build(),
+            number("liveMeetingDetailsDailyRequestRateThreshold", "Daily limit for live meeting details requests", MIN_LIVE_MEETING_THRESHOLD,
+                    DEFAULTS.liveMeetingDetailsDailyRequestRateThreshold)
+                    .hint("Live meeting details stop while fewer dashboard requests than this remain for the day.").build(),
+            bool("displayRoomSettings", "Room settings (meeting and alert, with controls)", DEFAULTS.displayRoomSettings).advanced().build(),
+            bool("displayAccountSettings", "Account settings (meeting and alert, with controls)", DEFAULTS.displayAccountSettings).advanced().build(),
+            SettingDescriptor.builder("excludePropertyGroups", "Leave out room property groups")
+                    .hint("Comma-separated: RoomUserDetails, RoomControlSettings, RoomDevices.").advanced().build(),
+            number("deviceMetaDataRetrievalTimeout", "Rooms list and account settings refresh, ms", MIN_COOLDOWN_MS,
+                    DEFAULTS.deviceMetaDataRetrievalTimeout).build(),
+            number("metricsRetrievalTimeout", "Room metrics refresh, ms", MIN_COOLDOWN_MS, DEFAULTS.metricsRetrievalTimeout).build(),
+            number("liveMeetingDetailsRetrievalTimeout", "Live meeting details refresh, ms", 0, DEFAULTS.liveMeetingDetailsRetrievalTimeout).build(),
+            number("roomUserDetailsRetrievalTimeout", "Room user details refresh, ms", MIN_COOLDOWN_MS,
+                    DEFAULTS.roomUserDetailsRetrievalTimeout).build(),
+            number("roomSettingsRetrievalTimeout", "Room settings refresh, ms", MIN_COOLDOWN_MS, DEFAULTS.roomSettingsRetrievalTimeout).build(),
+            number("roomDevicesRetrievalTimeout", "Room devices refresh, ms", MIN_COOLDOWN_MS, DEFAULTS.roomDevicesRetrievalTimeout).build(),
+            number("roomRequestPageSize", "Rooms and room devices page size", 1, DEFAULTS.roomRequestPageSize).max(300).build(),
+            number("roomMetricsPageSize", "Room metrics page size", 1, DEFAULTS.roomMetricsPageSize).max(300).build(),
+            number("locationRequestPageSize", "Locations page size", 1, DEFAULTS.locationRequestPageSize).max(300).build(),
+            number("executorServiceThreadCount", "Parallel room requests", 1, DEFAULTS.executorServiceThreadCount)
+                    .hint("Zoom allows about 20 requests a second on the Light and Medium limits.").build(),
+            number("maxErrorLength", "Longest error shown", 1, DEFAULTS.maxErrorLength).build(),
+            number("maxErrorCount", "Errors listed on the aggregator", 0, DEFAULTS.maxErrorCount).build(),
+            SettingDescriptor.builder("zoomRoomLocations", "Only rooms in these locations")
+                    .hint("Comma-separated location names; empty = all rooms.").advanced().build(),
+            SettingDescriptor.builder("zoomRoomTypes", "Only these room types").hint("Comma-separated; empty = all.").advanced().build(),
+            SettingDescriptor.builder("zoomOAuthHostname", "Zoom OAuth host").defaultValue(DEFAULTS.zoomOAuthHostname).endpoint().advanced().build());
+
+    /**
+     * The connection form, in the order it is shown.
+     */
+    public static List<SettingDescriptor> descriptors() {
+        return DESCRIPTORS;
+    }
+
+    /**
+     * The settings with the host's values; a missing value keeps its default, a value below its bound is raised to it.
+     *
+     * @throws IllegalArgumentException if a number or a flag does not parse; the message names the setting
+     */
+    public static ZoomSettings from(AdapterSettings values) {
+        ZoomSettings settings = new ZoomSettings();
+        settings.setAccountId(values.getString("accountId"));
+        settings.setLogin(values.getString("login"));
+        settings.setPassword(values.getString("password"));
+        settings.setWebhookSecretToken(values.getString("webhookSecretToken"));
+        settings.setHost(values.getString("host", settings.host));
+        settings.setProtocol(values.getString("protocol", settings.protocol));
+        settings.setPort(values.getInt("port", settings.port));
+        settings.setZoomOAuthHostname(values.getString("zoomOAuthHostname", settings.zoomOAuthHostname));
+        settings.setIncludeRoomsMetrics(values.getBoolean("includeRoomsMetrics", settings.includeRoomsMetrics));
+        settings.setIncludeRoomDevices(values.getBoolean("includeRoomDevices", settings.includeRoomDevices));
+        settings.setIncludeRoomDevicesInCalls(values.getBoolean("includeRoomDevicesInCalls", settings.includeRoomDevicesInCalls));
+        settings.setDisplayLiveMeetingDetails(values.getBoolean("displayLiveMeetingDetails", settings.displayLiveMeetingDetails));
+        settings.setDisplayRoomSettings(values.getBoolean("displayRoomSettings", settings.displayRoomSettings));
+        settings.setDisplayAccountSettings(values.getBoolean("displayAccountSettings", settings.displayAccountSettings));
+        settings.setLiveMeetingDetailsDailyRequestRateThreshold(values.getInt("liveMeetingDetailsDailyRequestRateThreshold",
+                settings.liveMeetingDetailsDailyRequestRateThreshold));
+        settings.setExcludePropertyGroups(values.getString("excludePropertyGroups"));
+        settings.setZoomRoomLocations(values.getString("zoomRoomLocations"));
+        settings.setZoomRoomTypes(values.getString("zoomRoomTypes"));
+        settings.setDeviceMetaDataRetrievalTimeout(values.getLong("deviceMetaDataRetrievalTimeout", settings.deviceMetaDataRetrievalTimeout));
+        settings.setMetricsRetrievalTimeout(values.getLong("metricsRetrievalTimeout", settings.metricsRetrievalTimeout));
+        settings.setLiveMeetingDetailsRetrievalTimeout(values.getLong("liveMeetingDetailsRetrievalTimeout",
+                settings.liveMeetingDetailsRetrievalTimeout));
+        settings.setRoomUserDetailsRetrievalTimeout(values.getLong("roomUserDetailsRetrievalTimeout", settings.roomUserDetailsRetrievalTimeout));
+        settings.setRoomSettingsRetrievalTimeout(values.getLong("roomSettingsRetrievalTimeout", settings.roomSettingsRetrievalTimeout));
+        settings.setRoomDevicesRetrievalTimeout(values.getLong("roomDevicesRetrievalTimeout", settings.roomDevicesRetrievalTimeout));
+        settings.setRoomRequestPageSize(values.getInt("roomRequestPageSize", settings.roomRequestPageSize));
+        settings.setRoomMetricsPageSize(values.getInt("roomMetricsPageSize", settings.roomMetricsPageSize));
+        settings.setLocationRequestPageSize(values.getInt("locationRequestPageSize", settings.locationRequestPageSize));
+        settings.setExecutorServiceThreadCount(values.getInt("executorServiceThreadCount", settings.executorServiceThreadCount));
+        settings.setMaxErrorLength(values.getInt("maxErrorLength", settings.maxErrorLength));
+        settings.setMaxErrorCount(values.getInt("maxErrorCount", settings.maxErrorCount));
+        return settings;
+    }
+
+    private static SettingDescriptor.Builder bool(String name, String label, boolean defaultValue) {
+        return SettingDescriptor.builder(name, label).type(Type.BOOL).defaultValue(String.valueOf(defaultValue));
+    }
+
+    /** An advanced int setting with a lower bound. */
+    private static SettingDescriptor.Builder number(String name, String label, long min, long defaultValue) {
+        return SettingDescriptor.builder(name, label).type(Type.INT).min(min).defaultValue(String.valueOf(defaultValue)).advanced();
+    }
 
     /**
      * What makes the connection unusable before any request, {@code null} when nothing does.
