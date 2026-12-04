@@ -20,9 +20,9 @@ import com.avispl.symphony.api.dal.cloud.AdapterStatus;
 import com.avispl.symphony.api.dal.cloud.ConnectResult;
 import com.avispl.symphony.api.dal.dto.monitor.aggregator.AggregatedDevice;
 import com.avispl.symphony.api.dal.error.ResourceNotReachableException;
-import com.avispl.symphony.dal.monitoring.zoom.mapping.PropertyNameConstants;
-import com.avispl.symphony.dal.monitoring.zoom.ZoomSettings;
+import com.avispl.symphony.dal.monitoring.zoom.ConnectionSettings;
 import com.avispl.symphony.dal.monitoring.zoom.api.ZoomApi;
+import com.avispl.symphony.dal.monitoring.zoom.mapping.PropertyNameConstants;
 import com.avispl.symphony.dal.monitoring.zoom.mapping.RoomDeviceMapper;
 import com.avispl.symphony.dal.monitoring.zoom.mapping.ZoomMapping;
 import com.avispl.symphony.dal.monitoring.zoom.poll.RoomsQuery;
@@ -49,11 +49,11 @@ public class ZoomAccountConnector {
     private static final Set<String> FAILING_KEYS = Set.of(PropertyNameConstants.LOGIN_ERROR_KEY, ZoomAccountPoller.UNREACHABLE_ERROR_KEY,
             ZoomAccountPoller.POLL_ERROR_KEY, PropertyNameConstants.ROOMS_LIST_RETRIEVAL_ERROR_KEY);
 
-    private final ZoomSettings settings;
+    private final ConnectionSettings settings;
     private final ZoomApi api;
     private final ZoomAccountState state;
 
-    public ZoomAccountConnector(ZoomSettings settings, ZoomApi api, ZoomAccountState state) {
+    public ZoomAccountConnector(ConnectionSettings settings, ZoomApi api, ZoomAccountState state) {
         this.settings = settings;
         this.api = api;
         this.state = state;

@@ -24,11 +24,11 @@ import com.avispl.symphony.api.dal.cloud.PollScope;
 import com.avispl.symphony.api.dal.dto.monitor.aggregator.AggregatedDevice;
 import com.avispl.symphony.api.dal.error.CommandFailureException;
 import com.avispl.symphony.api.dal.error.ResourceNotReachableException;
-import com.avispl.symphony.dal.monitoring.zoom.mapping.PropertyNameConstants;
-import com.avispl.symphony.dal.monitoring.zoom.ZoomSettings;
+import com.avispl.symphony.dal.monitoring.zoom.ConnectionSettings;
 import com.avispl.symphony.dal.monitoring.zoom.api.ZoomApi;
 import com.avispl.symphony.dal.monitoring.zoom.mapping.AggregatorStatisticsMapper;
 import com.avispl.symphony.dal.monitoring.zoom.mapping.MappedDevice;
+import com.avispl.symphony.dal.monitoring.zoom.mapping.PropertyNameConstants;
 import com.avispl.symphony.dal.monitoring.zoom.mapping.RoomData;
 import com.avispl.symphony.dal.monitoring.zoom.mapping.RoomMapper;
 import com.avispl.symphony.dal.monitoring.zoom.state.CachedResponse;
@@ -67,12 +67,12 @@ public class ZoomAccountPoller {
     static final String SETTINGS = "settings";
     static final String LIVE = "live";
 
-    private final ZoomSettings settings;
+    private final ConnectionSettings settings;
     private final ZoomApi api;
     private final ZoomAccountState state;
     private final RoomMapper mapper;
 
-    public ZoomAccountPoller(ZoomSettings settings, ZoomApi api, ZoomAccountState state) {
+    public ZoomAccountPoller(ConnectionSettings settings, ZoomApi api, ZoomAccountState state) {
         this.settings = settings;
         this.api = api;
         this.state = state;

@@ -12,7 +12,7 @@ import org.apache.commons.logging.LogFactory;
 
 import com.avispl.symphony.api.dal.cloud.WebhookReply;
 import com.avispl.symphony.api.dal.cloud.WebhookRequest;
-import com.avispl.symphony.dal.monitoring.zoom.ZoomSettings;
+import com.avispl.symphony.dal.monitoring.zoom.ConnectionSettings;
 import com.avispl.symphony.dal.monitoring.zoom.state.CachedResponse;
 import com.avispl.symphony.dal.monitoring.zoom.state.InCallOverride;
 import com.avispl.symphony.dal.monitoring.zoom.state.JoinedMeeting;
@@ -45,10 +45,10 @@ public class ZoomWebhookReceiver {
     private static final Log logger = LogFactory.getLog(ZoomWebhookReceiver.class);
     private static final ObjectMapper JSON = new ObjectMapper();
 
-    private final ZoomSettings settings;
+    private final ConnectionSettings settings;
     private final ZoomAccountState state;
 
-    public ZoomWebhookReceiver(ZoomSettings settings, ZoomAccountState state) {
+    public ZoomWebhookReceiver(ConnectionSettings settings, ZoomAccountState state) {
         this.settings = settings;
         this.state = state;
     }
@@ -67,7 +67,7 @@ public class ZoomWebhookReceiver {
 
     private WebhookReply judge(WebhookRequest request) throws Exception {
         String secret = settings.getWebhookSecretToken();
-        if (ZoomSettings.isBlank(secret)) {
+        if (ConnectionSettings.isBlank(secret)) {
             return WebhookReply.reject(401, "no webhook secret token configured");
         }
         if (!ZoomWebhookSignature.valid(secret, request.getHeaders().get("x-zm-request-timestamp"), request.getBody(),

@@ -14,7 +14,7 @@ import org.junit.jupiter.api.Test;
 
 import com.avispl.symphony.api.dal.dto.monitor.EndpointStatistics;
 import com.avispl.symphony.api.dal.dto.monitor.aggregator.AggregatedDevice;
-import com.avispl.symphony.dal.monitoring.zoom.ZoomSettings;
+import com.avispl.symphony.dal.monitoring.zoom.ConnectionSettings;
 import com.avispl.symphony.dal.monitoring.zoom.state.CachedResponse;
 import com.avispl.symphony.dal.monitoring.zoom.state.InCallOverride;
 import com.avispl.symphony.dal.monitoring.zoom.state.MetricsLimit;
@@ -32,7 +32,7 @@ class RoomMapperTest {
 
     private static final ObjectMapper JSON = new ObjectMapper();
 
-    private final ZoomSettings settings = new ZoomSettings();
+    private final ConnectionSettings settings = new ConnectionSettings();
     private final String roomId = UUID.randomUUID().toString();
     private final String userId = UUID.randomUUID().toString();
 

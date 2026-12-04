@@ -17,8 +17,8 @@ import org.junit.jupiter.api.Test;
 
 import com.avispl.symphony.api.dal.cloud.WebhookReply;
 import com.avispl.symphony.api.dal.cloud.WebhookRequest;
+import com.avispl.symphony.dal.monitoring.zoom.ConnectionSettings;
 import com.avispl.symphony.dal.monitoring.zoom.InMemoryMapCacheRepository;
-import com.avispl.symphony.dal.monitoring.zoom.ZoomSettings;
 import com.avispl.symphony.dal.monitoring.zoom.state.CachedResponse;
 import com.avispl.symphony.dal.monitoring.zoom.state.InCallOverride;
 import com.avispl.symphony.dal.monitoring.zoom.state.ZoomAccountState;
@@ -36,7 +36,7 @@ class ZoomWebhookReceiverTest {
     private static final ObjectMapper JSON = new ObjectMapper();
 
     private final InMemoryMapCacheRepository cache = new InMemoryMapCacheRepository();
-    private final ZoomSettings settings = new ZoomSettings();
+    private final ConnectionSettings settings = new ConnectionSettings();
     private final String secret = UUID.randomUUID().toString();
     private final String roomId = UUID.randomUUID().toString();
     private final String userId = UUID.randomUUID().toString();

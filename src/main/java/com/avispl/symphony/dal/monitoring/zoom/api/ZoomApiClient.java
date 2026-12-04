@@ -24,7 +24,7 @@ import com.avispl.symphony.api.dal.error.CommandFailureException;
 import com.avispl.symphony.api.dal.error.ResourceNotReachableException;
 import com.avispl.symphony.dal.communicator.RestCommunicator;
 
-import com.avispl.symphony.dal.monitoring.zoom.ZoomSettings;
+import com.avispl.symphony.dal.monitoring.zoom.ConnectionSettings;
 import com.avispl.symphony.dal.monitoring.zoom.state.AccessToken;
 import com.avispl.symphony.dal.monitoring.zoom.state.MetricsLimit;
 import com.avispl.symphony.dal.monitoring.zoom.state.ZoomAccountState;
@@ -50,7 +50,7 @@ public class ZoomApiClient extends RestCommunicator implements ZoomApi {
     private static final String RATE_LIMIT_REMAINING = "X-RateLimit-Remaining";
     private static final ObjectMapper JSON = new ObjectMapper();
 
-    private final ZoomSettings settings;
+    private final ConnectionSettings settings;
     private final ZoomAccountState state;
     private final ClientHttpRequestInterceptor metricsBudget = (request, body, execution) -> {
         var response = execution.execute(request, body);
@@ -68,7 +68,7 @@ public class ZoomApiClient extends RestCommunicator implements ZoomApi {
     /**
      * Call {@code init()} before the first request and {@code destroy()} when done.
      */
-    public ZoomApiClient(ZoomSettings settings, ZoomAccountState state) {
+    public ZoomApiClient(ConnectionSettings settings, ZoomAccountState state) {
         this.settings = settings;
         this.state = state;
         setHost(settings.getHost());

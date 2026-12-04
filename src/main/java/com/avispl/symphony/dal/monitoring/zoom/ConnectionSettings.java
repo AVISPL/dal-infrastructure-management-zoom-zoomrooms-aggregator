@@ -14,17 +14,17 @@ import com.avispl.symphony.api.dal.cloud.SettingDescriptor;
 import com.avispl.symphony.api.dal.cloud.SettingDescriptor.Type;
 
 /**
- * ZoomSettings
+ * ConnectionSettings
  * <p>
- * The settings of one Zoom account connection. {@link #descriptors()} is the connection form the host shows, {@link #from} reads the
- * values the host passes back. Same names, meanings and lower bounds as the CommProxy adapter; the cooldowns default longer, because the
+ * The settings of one Zoom account connection. Every cloud adapter keeps its own under this name: {@link #descriptors()} is the
+ * connection form the host shows, {@link #from} reads the values the host passes back. Same names, meanings and lower bounds as the CommProxy adapter; the cooldowns default longer, because the
  * host polls about once a minute.
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
  * @since 1.2.10
  */
-public class ZoomSettings {
+public class ConnectionSettings {
 
     /** Shortest cooldown a setting accepts, as in the CommProxy adapter. */
     static final long MIN_COOLDOWN_MS = 30_000L;
@@ -64,7 +64,7 @@ public class ZoomSettings {
     private int maxErrorCount = 10;
 
     /** The defaults the form prefills: those of a fresh object, so the form and {@link #from} never disagree. */
-    private static final ZoomSettings DEFAULTS = new ZoomSettings();
+    private static final ConnectionSettings DEFAULTS = new ConnectionSettings();
 
     private static final List<SettingDescriptor> DESCRIPTORS = List.of(
             SettingDescriptor.builder("accountId", "Zoom account ID").required()
@@ -123,8 +123,8 @@ public class ZoomSettings {
      *
      * @throws IllegalArgumentException if a number or a flag does not parse; the message names the setting
      */
-    public static ZoomSettings from(AdapterSettings values) {
-        ZoomSettings settings = new ZoomSettings();
+    public static ConnectionSettings from(AdapterSettings values) {
+        ConnectionSettings settings = new ConnectionSettings();
         settings.setAccountId(values.getString("accountId"));
         settings.setLogin(values.getString("login"));
         settings.setPassword(values.getString("password"));

@@ -11,7 +11,7 @@ import java.util.Set;
 
 import com.avispl.symphony.api.dal.dto.control.AdvancedControllableProperty;
 import com.avispl.symphony.api.dal.dto.monitor.ExtendedStatistics;
-import com.avispl.symphony.dal.monitoring.zoom.ZoomSettings;
+import com.avispl.symphony.dal.monitoring.zoom.ConnectionSettings;
 import com.avispl.symphony.dal.monitoring.zoom.state.CachedResponse;
 import com.avispl.symphony.dal.monitoring.zoom.state.MetricsLimit;
 
@@ -41,7 +41,7 @@ public final class AggregatorStatisticsMapper {
      * @param errors the poll's errors by key: error key or room id
      * @param monitoredDevices how many devices the poll reports
      */
-    public static ExtendedStatistics map(ZoomSettings settings, Map<String, CachedResponse> accountSettings, Map<String, String> errors,
+    public static ExtendedStatistics map(ConnectionSettings settings, Map<String, CachedResponse> accountSettings, Map<String, String> errors,
             MetricsLimit metricsLimit, Duration cycle, Duration lastCycleDuration, int monitoredDevices) {
         Map<String, String> statistics = new HashMap<>();
         List<AdvancedControllableProperty> controls = new ArrayList<>();

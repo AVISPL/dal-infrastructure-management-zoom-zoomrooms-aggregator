@@ -46,12 +46,12 @@ public class ZoomCloudDescriptorTest {
 
     @Test
     public void describeSettings_shouldReachZoomSettings_forEverySetting() throws Exception {
-        Map<String, Object> defaults = snapshot(new ZoomSettings());
+        Map<String, Object> defaults = snapshot(new ConnectionSettings());
 
         for (SettingDescriptor setting : new ZoomMonitoringAdapter().describeSettings()) {
-            ZoomSettings applied = ZoomSettings.from(new AdapterSettings(Collections.singletonMap(setting.getName(), otherThanDefault(setting))));
+            ConnectionSettings applied = ConnectionSettings.from(new AdapterSettings(Collections.singletonMap(setting.getName(), otherThanDefault(setting))));
 
-            Assertions.assertNotEquals(defaults, snapshot(applied), "setting " + setting.getName() + " does not reach ZoomSettings");
+            Assertions.assertNotEquals(defaults, snapshot(applied), "setting " + setting.getName() + " does not reach ConnectionSettings");
         }
     }
 
@@ -60,7 +60,7 @@ public class ZoomCloudDescriptorTest {
         Map<String, String> prefilled = new ZoomMonitoringAdapter().describeSettings().stream().filter(setting -> setting.getDefaultValue() != null)
                 .collect(Collectors.toMap(SettingDescriptor::getName, SettingDescriptor::getDefaultValue));
 
-        Assertions.assertEquals(snapshot(new ZoomSettings()), snapshot(ZoomSettings.from(new AdapterSettings(prefilled))));
+        Assertions.assertEquals(snapshot(new ConnectionSettings()), snapshot(ConnectionSettings.from(new AdapterSettings(prefilled))));
     }
 
     @Test
@@ -104,9 +104,9 @@ public class ZoomCloudDescriptorTest {
     }
 
     /** Every getter of the settings, by property name: what the adapter works with. */
-    private static Map<String, Object> snapshot(ZoomSettings settings) throws Exception {
+    private static Map<String, Object> snapshot(ConnectionSettings settings) throws Exception {
         Map<String, Object> values = new TreeMap<>();
-        for (PropertyDescriptor property : Introspector.getBeanInfo(ZoomSettings.class, Object.class).getPropertyDescriptors()) {
+        for (PropertyDescriptor property : Introspector.getBeanInfo(ConnectionSettings.class, Object.class).getPropertyDescriptors()) {
             if (property.getReadMethod() != null) {
                 values.put(property.getName(), property.getReadMethod().invoke(settings));
             }

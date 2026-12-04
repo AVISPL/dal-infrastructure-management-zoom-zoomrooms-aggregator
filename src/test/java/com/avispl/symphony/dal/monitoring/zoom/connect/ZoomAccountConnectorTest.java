@@ -18,9 +18,9 @@ import org.junit.jupiter.api.Test;
 import com.avispl.symphony.api.dal.cloud.AdapterStatus;
 import com.avispl.symphony.api.dal.cloud.ConnectResult;
 import com.avispl.symphony.api.dal.error.CommandFailureException;
+import com.avispl.symphony.dal.monitoring.zoom.ConnectionSettings;
 import com.avispl.symphony.dal.monitoring.zoom.FakeZoomApi;
 import com.avispl.symphony.dal.monitoring.zoom.InMemoryMapCacheRepository;
-import com.avispl.symphony.dal.monitoring.zoom.ZoomSettings;
 import com.avispl.symphony.dal.monitoring.zoom.state.MetricsLimit;
 import com.avispl.symphony.dal.monitoring.zoom.state.ZoomAccountState;
 
@@ -34,7 +34,7 @@ import com.avispl.symphony.dal.monitoring.zoom.state.ZoomAccountState;
 class ZoomAccountConnectorTest {
 
     private final InMemoryMapCacheRepository cache = new InMemoryMapCacheRepository();
-    private final ZoomSettings settings = new ZoomSettings();
+    private final ConnectionSettings settings = new ConnectionSettings();
     private final String roomId = UUID.randomUUID().toString();
     private final FakeZoomApi zoom = new FakeZoomApi();
     private ZoomAccountState state;

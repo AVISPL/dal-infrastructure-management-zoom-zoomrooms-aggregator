@@ -45,13 +45,13 @@ public class ZoomMonitoringAdapter implements MonitoringAdapter, AccountPoller, 
 
     private static final String NO_CACHE = "no account cache: the hosting service must open the adapter with one";
 
-    private ZoomSettings settings = new ZoomSettings();
+    private ConnectionSettings settings = new ConnectionSettings();
     private ZoomAccountState state;
     private ZoomApiClient api;
 
     @Override
     public List<SettingDescriptor> describeSettings() {
-        return ZoomSettings.descriptors();
+        return ConnectionSettings.descriptors();
     }
 
     /**
@@ -62,7 +62,7 @@ public class ZoomMonitoringAdapter implements MonitoringAdapter, AccountPoller, 
         if (accountCache == null) {
             throw new IllegalArgumentException("accountCache is required");
         }
-        settings = ZoomSettings.from(values == null ? new AdapterSettings(null) : values);
+        settings = ConnectionSettings.from(values == null ? new AdapterSettings(null) : values);
         ZoomAccountState opened = new ZoomAccountState(accountCache, settings.getAccountId(), settings.getLogin());
         // kept before init, so close() releases a client whose init failed
         api = new ZoomApiClient(settings, opened);

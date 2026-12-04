@@ -6,9 +6,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-import com.avispl.symphony.dal.monitoring.zoom.mapping.PropertyNameConstants;
-import com.avispl.symphony.dal.monitoring.zoom.ZoomSettings;
+import com.avispl.symphony.dal.monitoring.zoom.ConnectionSettings;
 import com.avispl.symphony.dal.monitoring.zoom.api.ZoomApi;
+import com.avispl.symphony.dal.monitoring.zoom.mapping.PropertyNameConstants;
 import com.avispl.symphony.dal.monitoring.zoom.mapping.ZoomMapping;
 import com.fasterxml.jackson.databind.JsonNode;
 
@@ -30,7 +30,7 @@ public final class RoomsQuery {
     /**
      * Every room entry of {@code rooms}, in Zoom's order.
      */
-    public static List<JsonNode> list(ZoomSettings settings, ZoomApi api) throws Exception {
+    public static List<JsonNode> list(ConnectionSettings settings, ZoomApi api) throws Exception {
         List<JsonNode> rooms = new ArrayList<>();
         for (String location : locationIds(settings, api)) {
             for (JsonNode room : api.getAll(roomsPath(settings, location), "rooms")) {
@@ -45,7 +45,7 @@ public final class RoomsQuery {
     /**
      * The location ids to list rooms by: {@code null} alone for every room.
      */
-    private static List<String> locationIds(ZoomSettings settings, ZoomApi api) throws Exception {
+    private static List<String> locationIds(ConnectionSettings settings, ZoomApi api) throws Exception {
         List<String> ids = new ArrayList<>();
         if (settings.locationNames().isEmpty()) {
             ids.add(null);
@@ -61,7 +61,7 @@ public final class RoomsQuery {
         return ids;
     }
 
-    private static String roomsPath(ZoomSettings settings, String locationId) {
+    private static String roomsPath(ConnectionSettings settings, String locationId) {
         StringBuilder path = new StringBuilder("rooms?page_size=").append(settings.getRoomRequestPageSize());
         if (settings.getZoomRoomTypes() != null) {
             path.append("&type=").append(settings.getZoomRoomTypes());

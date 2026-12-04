@@ -26,8 +26,8 @@ import org.junit.jupiter.api.Test;
 import org.springframework.web.client.RestTemplate;
 
 import com.avispl.symphony.api.dal.error.CommandFailureException;
+import com.avispl.symphony.dal.monitoring.zoom.ConnectionSettings;
 import com.avispl.symphony.dal.monitoring.zoom.InMemoryMapCacheRepository;
-import com.avispl.symphony.dal.monitoring.zoom.ZoomSettings;
 import com.avispl.symphony.dal.monitoring.zoom.state.AccessToken;
 import com.avispl.symphony.dal.monitoring.zoom.state.ZoomAccountState;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -48,7 +48,7 @@ class ZoomApiClientTest {
     private final List<String> requests = new CopyOnWriteArrayList<>();
     private final List<String> bearers = new CopyOnWriteArrayList<>();
     private final InMemoryMapCacheRepository cache = new InMemoryMapCacheRepository();
-    private ZoomSettings settings;
+    private ConnectionSettings settings;
     private ZoomAccountState state;
     private ZoomApiClient client;
 
@@ -57,7 +57,7 @@ class ZoomApiClientTest {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/", this::answer);
         server.start();
-        settings = new ZoomSettings();
+        settings = new ConnectionSettings();
         settings.setProtocol("http");
         settings.setHost("127.0.0.1");
         settings.setPort(server.getAddress().getPort());

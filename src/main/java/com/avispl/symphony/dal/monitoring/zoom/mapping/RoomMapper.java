@@ -15,7 +15,7 @@ import com.avispl.symphony.api.dal.dto.control.AdvancedControllableProperty;
 import com.avispl.symphony.api.dal.dto.monitor.EndpointStatistics;
 import com.avispl.symphony.api.dal.dto.monitor.Statistics;
 import com.avispl.symphony.api.dal.dto.monitor.aggregator.AggregatedDevice;
-import com.avispl.symphony.dal.monitoring.zoom.ZoomSettings;
+import com.avispl.symphony.dal.monitoring.zoom.ConnectionSettings;
 import com.avispl.symphony.dal.monitoring.zoom.state.CachedResponse;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
@@ -41,9 +41,9 @@ public final class RoomMapper {
     private static final String IN_MEETING = "InMeeting";
     private static final String OFFLINE_UPTIME = "ZR Offline";
 
-    private final ZoomSettings settings;
+    private final ConnectionSettings settings;
 
-    public RoomMapper(ZoomSettings settings) {
+    public RoomMapper(ConnectionSettings settings) {
         this.settings = settings;
     }
 

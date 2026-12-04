@@ -22,9 +22,9 @@ import com.avispl.symphony.api.dal.dto.monitor.EndpointStatistics;
 import com.avispl.symphony.api.dal.dto.monitor.ExtendedStatistics;
 import com.avispl.symphony.api.dal.dto.monitor.aggregator.AggregatedDevice;
 import com.avispl.symphony.api.dal.error.CommandFailureException;
+import com.avispl.symphony.dal.monitoring.zoom.ConnectionSettings;
 import com.avispl.symphony.dal.monitoring.zoom.FakeZoomApi;
 import com.avispl.symphony.dal.monitoring.zoom.InMemoryMapCacheRepository;
-import com.avispl.symphony.dal.monitoring.zoom.ZoomSettings;
 import com.avispl.symphony.dal.monitoring.zoom.state.CachedResponse;
 import com.avispl.symphony.dal.monitoring.zoom.state.InCallOverride;
 import com.avispl.symphony.dal.monitoring.zoom.state.MetricsLimit;
@@ -42,7 +42,7 @@ class ZoomAccountPollerTest {
     private static final Duration CYCLE = Duration.ofMinutes(1);
 
     private final InMemoryMapCacheRepository cache = new InMemoryMapCacheRepository();
-    private final ZoomSettings settings = new ZoomSettings();
+    private final ConnectionSettings settings = new ConnectionSettings();
     private final String roomA = UUID.randomUUID().toString();
     private final String roomB = UUID.randomUUID().toString();
     private final String userA = UUID.randomUUID().toString();
