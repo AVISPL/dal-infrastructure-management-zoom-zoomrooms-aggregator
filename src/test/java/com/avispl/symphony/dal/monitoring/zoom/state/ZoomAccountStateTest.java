@@ -5,11 +5,16 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
 import java.time.Duration;
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 import org.junit.jupiter.api.Test;
 
+import com.avispl.symphony.cache.api.repository.MapCacheRepository;
 import com.avispl.symphony.dal.monitoring.zoom.InMemoryMapCacheRepository;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 
 /**
  * ZoomAccountStateTest
@@ -46,6 +51,31 @@ class ZoomAccountStateTest {
     @Test
     void cycle_shouldBeTheDefault_whenNoPollToldIt() {
         assertEquals(ZoomAccountState.DEFAULT_CYCLE, new ZoomAccountState(cache).cycle());
+    }
+
+    @Test
+    void readAll_shouldReturnTheValuesFound_byKey() {
+        ZoomAccountState state = new ZoomAccountState(cache);
+        CachedResponse first = new CachedResponse(1L, 2L, JsonNodeFactory.instance.textNode(UUID.randomUUID().toString()));
+        CachedResponse third = new CachedResponse(3L, 4L, JsonNodeFactory.instance.textNode(UUID.randomUUID().toString()));
+        state.write("a", first);
+        state.write("c", third);
+
+        Map<String, CachedResponse> found = state.readAll(List.of("a", "b", "c"), CachedResponse.class);
+
+        assertEquals(Map.of("a", first, "c", third), found);
+    }
+
+    @Test
+    void readAll_shouldReadNothing_whenNoKeyIsAsked() {
+        MapCacheRepository<String, String> refusingBulkReads = new InMemoryMapCacheRepository() {
+            @Override
+            public List<String> get(Collection<String> keys) {
+                throw new IllegalStateException("a bulk read of no keys");
+            }
+        };
+
+        assertEquals(Map.of(), new ZoomAccountState(refusingBulkReads).readAll(List.of(), CachedResponse.class));
     }
 
     @Test

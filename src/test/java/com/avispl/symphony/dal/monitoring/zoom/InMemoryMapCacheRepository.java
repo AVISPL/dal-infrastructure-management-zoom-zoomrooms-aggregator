@@ -14,7 +14,7 @@ import com.avispl.symphony.cache.api.repository.MapCacheRepository;
 /**
  * InMemoryMapCacheRepository
  * <p>
- * The host's Redis cache for tests: entries and their lifetimes in memory; {@link #expireAll()} plays the
+ * The host's Redis cache for tests: entries and their lifetimes in memory; {@link #expireAll()} and {@link #pass(Duration)} play the
  * passing of time.
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
@@ -45,6 +45,14 @@ public class InMemoryMapCacheRepository implements MapCacheRepository<String, St
      */
     public void expireAll() {
         values.clear();
+    }
+
+    /**
+     * Drops the entries whose lifetime is not longer than {@code elapsed}, as if that much time passed; the due times inside the entries
+     * stay where they were.
+     */
+    public void pass(Duration elapsed) {
+        values.keySet().removeIf(key -> lifetimes.containsKey(key) && lifetimes.get(key).compareTo(elapsed) <= 0);
     }
 
     @Override

@@ -24,6 +24,14 @@ class ConnectionSettingsTest {
     }
 
     @Test
+    void getLong_shouldRefreshTheRoomsListEveryMinuteAndTheMetricsEveryFiveMinutes_byDefault() {
+        ConnectionSettings settings = TestSettings.of();
+
+        assertEquals(60_000L, settings.getLong("deviceMetaDataRetrievalTimeout"));
+        assertEquals(300_000L, settings.getLong("metricsRetrievalTimeout"));
+    }
+
+    @Test
     void collectsRoomDevices_shouldHold_whenTheGroupIsExcludedButRoomDevicesAreReported() {
         ConnectionSettings settings = TestSettings.of("excludePropertyGroups", " RoomDevices , RoomUserDetails", "includeRoomDevices", "true");
 

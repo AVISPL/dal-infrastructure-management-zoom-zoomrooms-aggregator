@@ -1,22 +1,25 @@
 /* Copyright (c) 2026 AVI-SPL Inc. All Rights Reserved. */
 package com.avispl.symphony.dal.monitoring.zoom;
 
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
+import com.avispl.symphony.dal.monitoring.zoom.api.ApiUsage;
 import com.avispl.symphony.dal.monitoring.zoom.api.ZoomApi;
 import com.avispl.symphony.dal.monitoring.zoom.state.MetricsLimit;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
 
 /**
  * FakeZoomApi
  * <p>
  * Zoom for tests: answers by the longest path prefix given to {@link #answer}, records every request, and fails a request nobody
- * answered.
+ * answered. A token renewal is the request {@value #RENEWAL}, answered or failed like any other, and needs no answer to succeed; holding a
+ * token asks nothing. Its usage counts the recorded requests by category, without 429s, headers or time, and tells the lowest Dashboard
+ * remainder it was given; like the real client, one object is one adapter call.
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
@@ -24,11 +27,15 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
  */
 public class FakeZoomApi implements ZoomApi {
 
+    /** The request a token renewal records. */
+    public static final String RENEWAL = "oauth/token";
+
     private static final ObjectMapper JSON = new ObjectMapper();
 
     private final Map<String, Object> answers = new ConcurrentHashMap<>();
     private final List<String> requests = new CopyOnWriteArrayList<>();
     private volatile MetricsLimit metricsLimit;
+    private volatile Integer lowestDashboardRemaining;
 
     /**
      * Answers requests whose path starts with {@code prefix} with this JSON.
@@ -55,6 +62,13 @@ public class FakeZoomApi implements ZoomApi {
      */
     public void tellMetricsLimit(MetricsLimit metricsLimit) {
         this.metricsLimit = metricsLimit;
+    }
+
+    /**
+     * Sets the lowest Dashboard remainder {@link #usage()} tells.
+     */
+    public void tellLowestDashboardRemaining(Integer remaining) {
+        this.lowestDashboardRemaining = remaining;
     }
 
     /**
@@ -91,16 +105,6 @@ public class FakeZoomApi implements ZoomApi {
     }
 
     @Override
-    public ArrayNode getAll(String path, String itemsField) throws Exception {
-        ArrayNode items = JSON.createArrayNode();
-        JsonNode page = get(path);
-        if (page != null) {
-            page.path(itemsField).forEach(items::add);
-        }
-        return items;
-    }
-
-    @Override
     public void patch(String path, Object body) throws Exception {
         requests.add("PATCH " + path);
         Object answer = answers.get("PATCH " + path);
@@ -110,7 +114,30 @@ public class FakeZoomApi implements ZoomApi {
     }
 
     @Override
+    public void token() {
+        // a token is held from the start
+    }
+
+    @Override
+    public void renewToken() throws Exception {
+        requests.add(RENEWAL);
+        if (answers.get(RENEWAL) instanceof Exception failure) {
+            throw failure;
+        }
+    }
+
+    @Override
     public MetricsLimit metricsLimit() {
         return metricsLimit;
+    }
+
+    @Override
+    public ApiUsage usage() {
+        Map<ApiUsage.Category, ApiUsage.CategoryUsage> categories = new EnumMap<>(ApiUsage.Category.class);
+        for (String request : requests) {
+            categories.merge(ApiUsage.Category.of(request.replace("PATCH ", "")), new ApiUsage.CategoryUsage(1, 0, null),
+                    (counted, one) -> new ApiUsage.CategoryUsage(counted.requests() + 1, 0, null));
+        }
+        return new ApiUsage(categories, 0, lowestDashboardRemaining);
     }
 }

@@ -3,20 +3,21 @@ package com.avispl.symphony.dal.monitoring.zoom.api;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.Base64;
+import java.util.EnumMap;
+import java.util.Map;
 import java.util.concurrent.Callable;
-import java.util.concurrent.TimeUnit;
 
 import javax.security.auth.login.FailedLoginException;
 
-import org.apache.hc.client5.http.config.RequestConfig;
 import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
-import org.apache.hc.client5.http.impl.classic.HttpClients;
-import org.apache.hc.core5.util.Timeout;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.client.ClientHttpRequestInterceptor;
+import org.springframework.http.client.ClientHttpResponse;
 import org.springframework.http.client.HttpComponentsClientHttpRequestFactory;
+import org.springframework.web.client.HttpStatusCodeException;
 import org.springframework.web.client.RestTemplate;
 
 import com.avispl.symphony.api.dal.error.CommandFailureException;
@@ -28,14 +29,14 @@ import com.avispl.symphony.dal.monitoring.zoom.state.MetricsLimit;
 import com.avispl.symphony.dal.monitoring.zoom.state.ZoomAccountState;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
 
 /**
  * ZoomApiClient
  * <p>
- * {@link ZoomApi} over {@link RestCommunicator}: Server-to-Server OAuth with the token shared through the account cache, one renewal on a
- * 401, retries of a per-second 429 (never of a metrics 429: that is a daily or per-minute limit), pagination, and the Dashboard API budget
- * read from the metrics responses. Same rules as the CommProxy adapter.
+ * {@link ZoomApi} over {@link RestCommunicator}: Server-to-Server OAuth with the token shared through the account cache, and the Dashboard API
+ * budget read from the metrics responses. A request is sent once: a 429 and a refused login come back as they are, the feeder decides what
+ * comes next. It counts what it sends, see {@link #usage()}. Requests go through the host's shared HTTP client, which this class never
+ * closes.
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
@@ -43,16 +44,21 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
  */
 public class ZoomApiClient extends RestCommunicator implements ZoomApi {
 
-    static final int ATTEMPTS = 10;
-    static final long RETRY_PAUSE_MS = 200L;
     private static final String OAUTH_PATH = "oauth/token";
     private static final String RATE_LIMIT_REMAINING = "X-RateLimit-Remaining";
+    private static final String RATE_LIMIT_TYPE = "X-RateLimit-Type";
     private static final ObjectMapper JSON = new ObjectMapper();
 
     private final ConnectionSettings settings;
     private final ZoomAccountState state;
     private final ClientHttpRequestInterceptor metricsBudget = (request, body, execution) -> {
-        var response = execution.execute(request, body);
+        long started = System.nanoTime();
+        ClientHttpResponse response = null;
+        try {
+            response = execution.execute(request, body);
+        } finally {
+            recordUsage(ApiUsage.Category.of(request.getURI().getPath()), System.nanoTime() - started, response);
+        }
         if (request.getURI().getPath().contains("metrics")) {
             recordMetricsLimit(response.getHeaders().getFirst(RATE_LIMIT_REMAINING), response.getStatusCode().value(),
                     response.getHeaders().getFirst(HttpHeaders.RETRY_AFTER));
@@ -60,16 +66,30 @@ public class ZoomApiClient extends RestCommunicator implements ZoomApi {
         return response;
     };
     private AccessToken token;
+    /** Whether a token held is kept until Zoom refuses it, rather than renewed half-way through its life; set before the first request. */
+    private boolean renewOnlyAfterRefusal;
     private volatile MetricsLimit metricsLimit;
-    private CloseableHttpClient httpClient;
+    // written by every thread that sends a request; usage and networkNanos are guarded by usage, not by this object, whose lock a token
+    // renewal holds for the length of its request
+    private final Map<ApiUsage.Category, ApiUsage.CategoryUsage> usage = new EnumMap<>(ApiUsage.Category.class);
+    private long networkNanos;
+    private Integer lowestDashboardRemaining;
+    private final CloseableHttpClient httpClient;
     private RestTemplate restTemplate;
 
     /**
      * Call {@code init()} before the first request and {@code destroy()} when done.
+     *
+     * @param httpClient the host's shared client, see {@link #obtainRestTemplate()}; {@code null} fails
      */
-    public ZoomApiClient(ConnectionSettings settings, ZoomAccountState state) {
+    public ZoomApiClient(ConnectionSettings settings, ZoomAccountState state, CloseableHttpClient httpClient) {
+        if (httpClient == null) {
+            // an adapter-owned client is what the host's shared one replaces
+            throw new IllegalStateException("The host lends no shared CloseableHttpClient; the Zoom adapter sends requests only through it");
+        }
         this.settings = settings;
         this.state = state;
+        this.httpClient = httpClient;
         setHost(settings.getString("host"));
         setPort(settings.getInt("port"));
         setProtocol(settings.getString("protocol"));
@@ -93,60 +113,31 @@ public class ZoomApiClient extends RestCommunicator implements ZoomApi {
     }
 
     @Override
-    public ArrayNode getAll(String path, String itemsField) throws Exception {
-        ArrayNode items = JSON.createArrayNode();
-        String nextPageToken = null;
-        do {
-            JsonNode page = get(nextPageToken == null ? path : path + "&next_page_token=" + nextPageToken);
-            if (page == null) {
-                break;
-            }
-            page.path(itemsField).forEach(items::add);
-            nextPageToken = page.path("next_page_token").asText(null);
-        } while (nextPageToken != null && !nextPageToken.isEmpty());
-        return items;
-    }
-
-    @Override
     public void patch(String path, Object body) throws Exception {
         request(path, () -> doPatch(path, body, String.class));
     }
 
     /**
-     * One request by the client's rules: the token is renewed once on a 401, a per-second 429 is retried (never a metrics one), a broken
-     * pooled connection is replaced. A 401 or 403 that remains is a refused login.
+     * One request, sent once: a 401 or 403 is a refused login, a 429 a {@link RateLimitedException}.
      */
     private String request(String path, Callable<String> call) throws Exception {
-        boolean renewed = false;
-        for (int attempt = 1; ; attempt++) {
-            try {
-                return call.call();
-            } catch (FailedLoginException e) {
-                // RestCommunicator turns a 401 into this
-                if (renewed) {
-                    throw e;
-                }
-                renewed = true;
-                renewToken();
-                continue;
-            } catch (CommandFailureException e) {
-                int code = e.getStatusCode();
-                if (code == 401 || code == 403) {
-                    throw unauthorized(path, e);
-                }
-                if (code != 429 || path.contains("metrics") || attempt >= ATTEMPTS) {
-                    throw e;
-                }
-            } catch (IllegalStateException e) {
-                // a broken pooled connection: start a new one, as the CommProxy adapter does
-                if (attempt >= ATTEMPTS) {
-                    throw e;
-                }
-                disconnect();
-                connect();
+        try {
+            return call.call();
+        } catch (CommandFailureException e) {
+            int code = e.getStatusCode();
+            if (code == 401 || code == 403) {
+                throw unauthorized(path, e);
             }
-            TimeUnit.MILLISECONDS.sleep(RETRY_PAUSE_MS);
+            if (code == 429) {
+                throw new RateLimitedException(e, ApiUsage.Category.of(path), perSecond(e));
+            }
+            throw e;
         }
+    }
+
+    private static boolean perSecond(CommandFailureException e) {
+        return e.getCause() instanceof HttpStatusCodeException http && http.getResponseHeaders() != null
+                && "QPS".equalsIgnoreCase(http.getResponseHeaders().getFirst(RATE_LIMIT_TYPE));
     }
 
     @Override
@@ -154,38 +145,30 @@ public class ZoomApiClient extends RestCommunicator implements ZoomApi {
         return metricsLimit;
     }
 
+    /**
+     * Counted when the request goes through the HTTP client, the OAuth token request included; the network time ends when the response
+     * headers arrive, before the body is read.
+     */
+    @Override
+    public ApiUsage usage() {
+        synchronized (usage) {
+            return new ApiUsage(usage, networkNanos / 1_000_000, lowestDashboardRemaining);
+        }
+    }
+
     @Override
     protected void authenticate() {
         // the bearer token is added per request, see putExtraRequestHeaders
     }
 
-    @Override
-    protected void internalDestroy() {
-        try {
-            if (httpClient != null) {
-                httpClient.close();
-            }
-        } catch (IOException e) {
-            logger.warn("Zoom HTTP client did not close cleanly", e);
-        } finally {
-            httpClient = null;
-            restTemplate = null;
-            super.internalDestroy();
-        }
-    }
-
     /**
-     * A RestTemplate on an HTTP client without automatic retries. RestCommunicator's own client keeps HttpClient 5's default strategy,
-     * which waits out a 429's Retry-After inside the request: for Zoom's daily metrics limit that is until midnight UTC. Retries are this
-     * class's business.
+     * A RestTemplate on the host's shared client, whose automatic retries are off. RestCommunicator's own client keeps HttpClient 5's
+     * default strategy, which waits out a 429's Retry-After inside the request: for Zoom's daily metrics limit that is until midnight UTC.
+     * Whether to ask again is the feeder's business.
      */
     @Override
     protected synchronized RestTemplate obtainRestTemplate() {
         if (restTemplate == null) {
-            Timeout timeout = Timeout.ofMilliseconds(getTimeout());
-            httpClient = HttpClients.custom().disableAutomaticRetries()
-                    .setDefaultRequestConfig(RequestConfig.custom().setConnectionRequestTimeout(timeout).setResponseTimeout(timeout).build())
-                    .build();
             restTemplate = new RestTemplate(new HttpComponentsClientHttpRequestFactory(httpClient));
             restTemplate.getInterceptors().add(metricsBudget);
         }
@@ -204,17 +187,39 @@ public class ZoomApiClient extends RestCommunicator implements ZoomApi {
         return super.putExtraRequestHeaders(httpMethod, uri, headers);
     }
 
+    /**
+     * The token held. A token held is never renewed here: requests run on the host's work pool, and the token is the calling thread's to
+     * renew. One obtained by {@link #token()} stays valid for the rest of the call, as it is fresh for the first half of its life, unless
+     * the call renews {@link #renewOnlyAfterRefusal() only after a refusal}: then the refusal of an expired one renews it.
+     */
     private synchronized String bearer() throws Exception {
         if (token == null) {
-            token = state.read(ZoomAccountState.TOKEN, AccessToken.class);
-        }
-        if (token == null || !token.isFresh(System.currentTimeMillis())) {
-            renewToken();
+            // a request made without token() first is on the calling thread
+            token();
         }
         return token.value();
     }
 
-    private synchronized void renewToken() throws Exception {
+    @Override
+    public synchronized void token() throws Exception {
+        if (token == null) {
+            token = state.read(ZoomAccountState.TOKEN, AccessToken.class);
+        }
+        if (token == null || !renewOnlyAfterRefusal && !token.isFresh(System.currentTimeMillis())) {
+            renewToken();
+        }
+    }
+
+    /**
+     * Keeps a held token, even past half its life, until Zoom refuses it: a batch call leaves the renewal to the account-level call, which
+     * runs first in every tick, so the token key keeps one writer except after a refusal.
+     */
+    public synchronized void renewOnlyAfterRefusal() {
+        renewOnlyAfterRefusal = true;
+    }
+
+    @Override
+    public synchronized void renewToken() throws Exception {
         String missing = settings.missingCredentials();
         if (missing != null) {
             throw new FailedLoginException(missing);
@@ -238,19 +243,55 @@ public class ZoomApiClient extends RestCommunicator implements ZoomApi {
                     + "data or OAuth application settings.", settings.getString("accountId")));
         }
         token = AccessToken.issued(response.accessToken(), issuedAt, response.expiresIn() == null ? 3600 : response.expiresIn());
-        state.write(ZoomAccountState.TOKEN, token);
+        // the cache refuses a lifetime that is not positive
+        state.write(ZoomAccountState.TOKEN, token, Duration.ofMillis(Math.max(1, token.expiresAt() - System.currentTimeMillis())));
+    }
+
+    /**
+     * @param response {@code null} when no response came
+     */
+    private void recordUsage(ApiUsage.Category category, long nanos, ClientHttpResponse response) throws IOException {
+        int rateLimited = response != null && response.getStatusCode().value() == 429 ? 1 : 0;
+        ApiUsage.RateLimitHeaders headers = null;
+        if (response != null) {
+            HttpHeaders received = response.getHeaders();
+            headers = new ApiUsage.RateLimitHeaders(received.getFirst("X-RateLimit-Category"), received.getFirst(RATE_LIMIT_TYPE),
+                    received.getFirst("X-RateLimit-Limit"), received.getFirst(RATE_LIMIT_REMAINING), received.getFirst(HttpHeaders.RETRY_AFTER));
+        }
+        Integer remaining = headers == null ? null : remaining(headers.remaining());
+        boolean dashboard = category == ApiUsage.Category.HEAVY || category == ApiUsage.Category.RESOURCE_INTENSIVE;
+        synchronized (usage) {
+            networkNanos += nanos;
+            ApiUsage.CategoryUsage last = usage.get(category);
+            usage.put(category, last == null ? new ApiUsage.CategoryUsage(1, rateLimited, headers)
+                    : new ApiUsage.CategoryUsage(last.requests() + 1, last.rateLimited() + rateLimited,
+                            headers == null ? last.headers() : headers.over(last.headers())));
+            // parallel responses arrive in any order: the lowest remainder is the latest Zoom counted
+            if (dashboard && remaining != null && (lowestDashboardRemaining == null || remaining < lowestDashboardRemaining)) {
+                lowestDashboardRemaining = remaining;
+            }
+        }
+    }
+
+    /**
+     * X-RateLimit-Remaining as a number, {@code null} when absent or unreadable.
+     */
+    private static Integer remaining(String header) {
+        if (header == null) {
+            return null;
+        }
+        try {
+            return Integer.valueOf(header.trim());
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     private void recordMetricsLimit(String remainingHeader, int status, String retryAfter) {
         MetricsLimit last = metricsLimit;
-        Integer remaining = last == null ? null : last.remaining();
-        if (remainingHeader != null) {
-            try {
-                remaining = Integer.valueOf(remainingHeader.trim());
-            } catch (NumberFormatException e) {
-                // an unreadable header leaves the last known remainder
-            }
-        }
+        Integer told = remaining(remainingHeader);
+        // an absent or unreadable header leaves the last known remainder
+        Integer remaining = told != null ? told : last == null ? null : last.remaining();
         long blockedUntil = last == null ? 0 : last.blockedUntil();
         if (status == 429) {
             Long until = MetricsLimit.retryAfter(retryAfter, remaining, System.currentTimeMillis());

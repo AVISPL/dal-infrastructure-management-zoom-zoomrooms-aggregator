@@ -16,7 +16,9 @@ import com.avispl.symphony.api.dal.dto.monitor.EndpointStatistics;
 import com.avispl.symphony.api.dal.dto.monitor.Statistics;
 import com.avispl.symphony.api.dal.dto.monitor.aggregator.AggregatedDevice;
 import com.avispl.symphony.dal.monitoring.zoom.ConnectionSettings;
+import com.avispl.symphony.dal.monitoring.zoom.state.BudgetBook;
 import com.avispl.symphony.dal.monitoring.zoom.state.CachedResponse;
+import com.avispl.symphony.dal.monitoring.zoom.state.InCallOverride;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -25,7 +27,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
  * RoomMapper
  * <p>
  * Builds a Zoom Room and its room devices from cached Zoom responses, with the same properties, controls and inCall as the CommProxy
- * adapter. Pure: reads only {@link RoomData} and the settings.
+ * adapter. Pure: reads only {@link RoomData}, the settings and the degradation level.
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
@@ -36,29 +38,89 @@ public final class RoomMapper {
     private static final String OFFLINE_UPTIME = "ZR Offline";
 
     private final ConnectionSettings settings;
+    private final int level;
 
     public RoomMapper(ConnectionSettings settings) {
-        this.settings = settings;
+        this(settings, 0);
     }
 
     /**
-     * Whether the room's status is a meeting, as {@link #map(RoomData)} decides it: the metrics' status, else the rooms list's.
+     * @param level the degradation level the poll works at; at the top one no metrics are requested
+     */
+    public RoomMapper(ConnectionSettings settings, int level) {
+        this.settings = settings;
+        this.level = level;
+    }
+
+    /**
+     * Whether the room's status is a meeting, as {@link #map(RoomData)} decides it.
      */
     public boolean inMeeting(RoomData data) {
-        String status = data.room.path("status").asText().replace(" ", "");
-        if (settings.isIncludeRoomsMetrics() && data.metric != null) {
-            Map<String, String> metrics = new HashMap<>();
-            ZoomMapping.processor().applyProperties(metrics, data.metric, "ZoomRoomMetrics");
-            status = metrics.getOrDefault(PropertyNameConstants.METRICS_ROOM_STATUS, status);
-        }
-        return DeviceStatus.isInCall(status);
+        return DeviceStatus.isInCall(status(data).value());
     }
 
     /**
-     * Whether the cache holds every response the room needs: the metrics (when on) and each of its enabled groups.
+     * A hash of what the account-level call knows of the room: the JSON text of its rooms list and metrics entries (content only) and the
+     * status they resolve to, which can change with only the times the two came.
+     */
+    public int accountFingerprint(RoomData data) {
+        // shortcut: a 32-bit hash, a collision delays a change to the room's next report by interval; use a digest if one is ever seen
+        return Objects.hash(text(data.room), text(data.metric), status(data).value());
+    }
+
+    /**
+     * A hash of what a batch adds to the room: the JSON text of its groups' bodies and its webhook inCall.
+     */
+    public static int groupsFingerprint(RoomData data) {
+        InCallOverride override = data.override;
+        return Objects.hash(text(body(data.user)), text(body(data.devices)), text(body(data.settings)), text(body(data.live)),
+                override == null ? null : override.inCall() + "@" + override.at());
+    }
+
+    private static JsonNode body(CachedResponse response) {
+        return response == null ? null : response.body();
+    }
+
+    /**
+     * The JSON text: unlike {@link JsonNode#hashCode()}, which sums its fields, its hash tells two fields flipped in opposite directions
+     * apart, and it is the same on every JVM.
+     */
+    private static String text(JsonNode node) {
+        return node == null ? null : node.toString();
+    }
+
+    /**
+     * A room's status, the epoch millis of the response it came from, and whether that was the metrics.
+     */
+    private record Status(String value, long at, boolean fromMetrics) {
+    }
+
+    /**
+     * The room's status from the fresher of the two responses that carry it: the metrics' when they are on, hold the room and are not
+     * older than the rooms list; else the rooms list's. Metrics refresh far less often than the rooms list, so the older one would report
+     * a meeting start or end minutes late.
+     */
+    private Status status(RoomData data) {
+        String listed = data.room.path("status").asText().replace(" ", "");
+        if (!settings.isIncludeRoomsMetrics() || data.metric == null || data.metricsAt == null || data.roomsAt > data.metricsAt) {
+            return new Status(listed, data.roomsAt, false);
+        }
+        String status = metricProperties(data.metric).getOrDefault(PropertyNameConstants.METRICS_ROOM_STATUS, listed);
+        return new Status(status, data.metricsAt, true);
+    }
+
+    private static Map<String, String> metricProperties(JsonNode metric) {
+        Map<String, String> metrics = new HashMap<>();
+        ZoomMapping.processor().applyProperties(metrics, metric, "ZoomRoomMetrics");
+        return metrics;
+    }
+
+    /**
+     * Whether the cache holds every response the room needs: the metrics (when on and requested at this level) and each of its enabled
+     * groups.
      */
     public boolean complete(RoomData data) {
-        return (!settings.isIncludeRoomsMetrics() || data.metricsAt != null)
+        return (!settings.isIncludeRoomsMetrics() || level >= BudgetBook.TOP_LEVEL || data.metricsAt != null)
                 && (!settings.collectsUserDetails() || data.user != null)
                 && (!settings.collectsRoomDevices() || data.devices != null)
                 && (!settings.collectsRoomSettings() || data.settings != null);
@@ -73,10 +135,10 @@ public final class RoomMapper {
         Map<String, String> properties = new HashMap<>(room.getProperties() == null ? Map.of() : room.getProperties());
         List<AdvancedControllableProperty> controls = new ArrayList<>();
 
-        applyMetrics(data, properties, times);
-        boolean inMeeting = DeviceStatus.isInCall(properties.get(PropertyNameConstants.METRICS_ROOM_STATUS));
-        applyInCall(data, room, properties, times);
-        if (inMeeting) {
+        Status status = status(data);
+        applyMetrics(data, status, properties, times);
+        applyInCall(data, status, room, times);
+        if (DeviceStatus.isInCall(status.value())) {
             applyLiveMeeting(data, properties, times);
         }
         if (settings.collectsUserDetails() && data.user != null && data.user.body() != null) {
@@ -121,12 +183,17 @@ public final class RoomMapper {
         return room;
     }
 
-    private void applyMetrics(RoomData data, Map<String, String> properties, Map<String, Long> times) {
+    /**
+     * The metrics' properties, timed by the metrics; the room status only when it came from them, else the rooms list's stands.
+     */
+    private void applyMetrics(RoomData data, Status status, Map<String, String> properties, Map<String, Long> times) {
         if (!settings.isIncludeRoomsMetrics() || data.metric == null || data.metricsAt == null) {
             return;
         }
-        Map<String, String> metrics = new HashMap<>();
-        ZoomMapping.processor().applyProperties(metrics, data.metric, "ZoomRoomMetrics");
+        Map<String, String> metrics = metricProperties(data.metric);
+        if (!status.fromMetrics()) {
+            metrics.remove(PropertyNameConstants.METRICS_ROOM_STATUS);
+        }
         String startedAt = metrics.get("Metrics#LastStartTime");
         if (startedAt != null) {
             Duration uptime = Duration.between(Instant.parse(startedAt), Instant.now());
@@ -140,18 +207,19 @@ public final class RoomMapper {
     }
 
     /**
-     * inCall from the webhook while it holds over the metrics, else from the room status; none when metrics are off and no webhook told.
+     * inCall from the webhook while it holds over the response the status came from, else from the status; none when metrics are off and
+     * no webhook told.
      */
-    private void applyInCall(RoomData data, AggregatedDevice room, Map<String, String> properties, Map<String, Long> times) {
-        Long metricsAt = settings.isIncludeRoomsMetrics() ? data.metricsAt : null;
+    private void applyInCall(RoomData data, Status status, AggregatedDevice room, Map<String, Long> times) {
+        boolean metricsOn = settings.isIncludeRoomsMetrics();
         boolean inCall;
         long at;
-        if (data.override != null && data.override.holdsOver(metricsAt)) {
+        if (data.override != null && data.override.holdsOver(metricsOn ? status.at() : null)) {
             inCall = data.override.inCall();
             at = data.override.at();
-        } else if (settings.isIncludeRoomsMetrics()) {
-            inCall = DeviceStatus.isInCall(properties.get(PropertyNameConstants.METRICS_ROOM_STATUS));
-            at = metricsAt != null ? metricsAt : data.roomsAt;
+        } else if (metricsOn) {
+            inCall = DeviceStatus.isInCall(status.value());
+            at = status.at();
         } else {
             return;
         }

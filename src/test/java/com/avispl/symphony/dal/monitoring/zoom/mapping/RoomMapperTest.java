@@ -58,6 +58,70 @@ class RoomMapperTest {
     }
 
     @Test
+    void map_shouldTakeStatusAndInCallFromTheRoomsList_andTimeThemByIt_whenTheRoomsListIsNewerThanTheMetrics() throws Exception {
+        long metricsAt = 1_000L;
+        long roomsAt = 2_000L;
+        RoomData data = new RoomData(room("InMeeting"), roomsAt).metric(metric("Available", null), metricsAt);
+        RoomMapper mapper = new RoomMapper(settings);
+
+        MappedDevice mapped = mapper.map(data).get(0);
+
+        assertEquals("InMeeting", mapped.device().getProperties().get("Metrics#RoomStatus"));
+        assertEquals(roomsAt, mapped.times().get("Metrics#RoomStatus").longValue());
+        assertTrue(inCall(mapped.device()));
+        assertEquals(roomsAt, mapped.times().get(MappedDevice.IN_CALL).longValue());
+        assertTrue(mapper.inMeeting(data), "inMeeting agrees with map");
+        assertEquals("1970-01-01T00:00:01Z", mapped.device().getProperties().get("Metrics#DataRetrievedTime"), "the rest stays from the metrics");
+    }
+
+    @Test
+    void map_shouldTimeStatusAndInCallByTheRoomsList_whenTheNewerMetricsDoNotHoldTheRoom() throws Exception {
+        long roomsAt = 1_000L;
+        long eventAt = roomsAt - InCallOverride.SETTLE_MS + 1;
+        RoomData data = new RoomData(room("InMeeting"), roomsAt).metric(null, roomsAt + InCallOverride.SETTLE_MS);
+        RoomMapper mapper = new RoomMapper(settings);
+
+        MappedDevice mapped = mapper.map(data).get(0);
+        MappedDevice overridden = mapper.map(data.override(new InCallOverride(false, eventAt))).get(0);
+
+        assertTrue(inCall(mapped.device()));
+        assertEquals(roomsAt, mapped.times().get(MappedDevice.IN_CALL).longValue());
+        assertEquals(roomsAt, mapped.times().get("Metrics#RoomStatus").longValue());
+        assertFalse(inCall(overridden.device()), "the webhook holds over the rooms list, observed within its settle time");
+    }
+
+    @Test
+    void map_shouldTakeStatusAndInCallFromTheMetrics_whenTheyCameWithTheRoomsList() throws Exception {
+        long at = 1_000L;
+        RoomData data = new RoomData(room("InMeeting"), at).metric(metric("Available", null), at);
+        RoomMapper mapper = new RoomMapper(settings);
+
+        MappedDevice mapped = mapper.map(data).get(0);
+
+        assertEquals("Available", mapped.device().getProperties().get("Metrics#RoomStatus"));
+        assertFalse(inCall(mapped.device()));
+        assertFalse(mapper.inMeeting(data));
+    }
+
+    @Test
+    void map_shouldTakeInCallFromTheWebhook_whileTheRoomsListIsNewerButOlderThanItsSettleTime() throws Exception {
+        long eventAt = 10_000L;
+        RoomData data = new RoomData(room("Available"), eventAt + InCallOverride.SETTLE_MS - 1).metric(metric("Available", null), 1_000L)
+                .override(new InCallOverride(true, eventAt));
+
+        assertTrue(inCall(new RoomMapper(settings).map(data).get(0).device()));
+    }
+
+    @Test
+    void map_shouldTakeInCallFromTheRoomsList_onceItHasSettled_whenItIsNewerThanTheMetrics() throws Exception {
+        long eventAt = 10_000L;
+        RoomData data = new RoomData(room("Available"), eventAt + InCallOverride.SETTLE_MS).metric(metric("Available", null), 1_000L)
+                .override(new InCallOverride(true, eventAt));
+
+        assertFalse(inCall(new RoomMapper(settings).map(data).get(0).device()));
+    }
+
+    @Test
     void map_shouldTakeInCallFromTheWebhook_whileTheMetricsAreOlderThanItsSettleTime() throws Exception {
         long eventAt = 10_000L;
         RoomData data = new RoomData(room("Available"), 1_000L).metric(metric("Available", null), eventAt + InCallOverride.SETTLE_MS - 1)
@@ -85,6 +149,16 @@ class RoomMapperTest {
         AggregatedDevice room = new RoomMapper(settings).map(new RoomData(room("InMeeting"), 1_000L)).get(0).device();
 
         assertNull(room.getMonitoredStatistics());
+    }
+
+    @Test
+    void map_shouldLeaveTheRoomStatusAsTheRoomsListMapsIt_whenMetricsAreOffAndTheRoomHasNoStatus() throws Exception {
+        settings = TestSettings.of("includeRoomsMetrics", "false");
+        JsonNode room = JSON.readTree("{\"room_id\":\"" + roomId + "\",\"id\":\"" + userId + "\",\"name\":\"Room\"}");
+
+        Map<String, String> properties = new RoomMapper(settings).map(new RoomData(room, 1_000L)).get(0).device().getProperties();
+
+        assertNull(properties.get("Metrics#RoomStatus"));
     }
 
     @Test
@@ -150,11 +224,26 @@ class RoomMapperTest {
     }
 
     @Test
-    void inMeeting_shouldFollowTheMetrics_overTheRoomsList() throws Exception {
+    void inMeeting_shouldFollowTheMetrics_whenTheyAreNewerThanTheRoomsList() throws Exception {
         RoomMapper mapper = new RoomMapper(settings);
 
         assertTrue(mapper.inMeeting(new RoomData(room("Available"), 1L).metric(metric("In Meeting", null), 2L)));
         assertFalse(mapper.inMeeting(new RoomData(room("InMeeting"), 1L).metric(metric("Available", null), 2L)));
+    }
+
+    @Test
+    void inMeeting_shouldFollowTheRoomsList_whenItIsNewerThanTheMetrics() throws Exception {
+        RoomMapper mapper = new RoomMapper(settings);
+
+        assertTrue(mapper.inMeeting(new RoomData(room("InMeeting"), 2L).metric(metric("Available", null), 1L)));
+        assertFalse(mapper.inMeeting(new RoomData(room("Available"), 2L).metric(metric("In Meeting", null), 1L)));
+    }
+
+    @Test
+    void inMeeting_shouldFollowTheRoomsList_whenMetricsAreOff() throws Exception {
+        settings = TestSettings.of("includeRoomsMetrics", "false");
+
+        assertTrue(new RoomMapper(settings).inMeeting(new RoomData(room("InMeeting"), 2L).metric(metric("Available", null), 3L)));
     }
 
     private JsonNode room(String status) throws Exception {

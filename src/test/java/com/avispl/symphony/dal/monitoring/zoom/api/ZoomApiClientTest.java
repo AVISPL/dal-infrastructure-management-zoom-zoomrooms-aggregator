@@ -2,6 +2,7 @@
 package com.avispl.symphony.dal.monitoring.zoom.api;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -10,6 +11,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.List;
@@ -17,17 +19,22 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadLocalRandom;
 
 import javax.security.auth.login.FailedLoginException;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
 import org.junit.jupiter.api.Test;
 import org.springframework.web.client.RestTemplate;
 
 import com.avispl.symphony.api.dal.error.CommandFailureException;
 import com.avispl.symphony.dal.monitoring.zoom.ConnectionSettings;
 import com.avispl.symphony.dal.monitoring.zoom.InMemoryMapCacheRepository;
+import com.avispl.symphony.dal.monitoring.zoom.TestResources;
 import com.avispl.symphony.dal.monitoring.zoom.TestSettings;
 import com.avispl.symphony.dal.monitoring.zoom.state.AccessToken;
 import com.avispl.symphony.dal.monitoring.zoom.state.ZoomAccountState;
@@ -46,10 +53,13 @@ import com.sun.net.httpserver.HttpServer;
 class ZoomApiClientTest {
 
     private HttpServer server;
+    // one thread per request, as Zoom answers parallel requests in parallel
+    private final ExecutorService serverThreads = Executors.newCachedThreadPool();
     private final Map<String, Deque<String[]>> answers = new ConcurrentHashMap<>();
     private final List<String> requests = new CopyOnWriteArrayList<>();
     private final List<String> bearers = new CopyOnWriteArrayList<>();
     private final InMemoryMapCacheRepository cache = new InMemoryMapCacheRepository();
+    private final TestResources resources = new TestResources();
     private ConnectionSettings settings;
     private ZoomAccountState state;
     private ZoomApiClient client;
@@ -57,12 +67,13 @@ class ZoomApiClientTest {
     @BeforeEach
     void setUp() throws Exception {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setExecutor(serverThreads);
         server.createContext("/", this::answer);
         server.start();
         String port = String.valueOf(server.getAddress().getPort());
         settings = TestSettings.withCredentials("protocol", "http", "host", "127.0.0.1", "port", port, "zoomOAuthHostname", "127.0.0.1:" + port);
         state = new ZoomAccountState(cache);
-        client = new ZoomApiClient(settings, state);
+        client = new ZoomApiClient(settings, state, resources.shared(CloseableHttpClient.class));
         client.init();
     }
 
@@ -70,6 +81,8 @@ class ZoomApiClientTest {
     void tearDown() {
         client.destroy();
         server.stop(0);
+        serverThreads.shutdownNow();
+        resources.close();
     }
 
     @Test
@@ -78,7 +91,7 @@ class ZoomApiClientTest {
         answer("/oauth/token", 200, "{\"access_token\":\"" + token + "\",\"expires_in\":3600}");
         answer("/v2/users/u1", 200, "{\"id\":\"u1\"}");
         answer("/v2/users/u1", 200, "{\"id\":\"u1\"}");
-        ZoomApiClient other = new ZoomApiClient(settings, new ZoomAccountState(cache));
+        ZoomApiClient other = new ZoomApiClient(settings, new ZoomAccountState(cache), resources.shared(CloseableHttpClient.class));
         other.init();
 
         client.get("users/u1");
@@ -92,7 +105,7 @@ class ZoomApiClientTest {
     @Test
     void get_shouldReadTheBody_whenTheRestTemplateHasNoJackson2Converter() throws Exception {
         // the host runs Spring 7, whose RestTemplate converts JSON with Jackson 3 and cannot make a Jackson 2 JsonNode
-        ZoomApiClient hosted = new ZoomApiClient(settings, state) {
+        ZoomApiClient hosted = new ZoomApiClient(settings, state, resources.shared(CloseableHttpClient.class)) {
             @Override
             protected synchronized RestTemplate obtainRestTemplate() {
                 RestTemplate template = super.obtainRestTemplate();
@@ -112,27 +125,81 @@ class ZoomApiClientTest {
     }
 
     @Test
-    void get_shouldRenewTheTokenOnce_whenZoomAnswers401() throws Exception {
+    void get_shouldRefuseTheLoginAfterOneRequestWithoutRenewingTheToken_whenZoomAnswers401() {
         state.write(ZoomAccountState.TOKEN, AccessToken.issued("revoked", System.currentTimeMillis(), 3600));
         answer("/v2/rooms", 401, "{}");
         answer("/oauth/token", 200, "{\"access_token\":\"fresh\",\"expires_in\":3600}");
         answer("/v2/rooms", 200, "{\"rooms\":[]}");
 
-        JsonNode rooms = client.get("rooms");
+        assertThrows(FailedLoginException.class, () -> client.get("rooms"));
 
-        assertTrue(rooms.has("rooms"));
-        assertEquals("Bearer fresh", bearers.get(bearers.size() - 1));
-        assertEquals("fresh", state.read(ZoomAccountState.TOKEN, AccessToken.class).value());
+        assertEquals(List.of("GET /v2/rooms"), requests, "the feeder renews the token, on the calling thread");
     }
 
     @Test
-    void get_shouldFailTheLogin_whenZoomStillAnswers401AfterRenewal() {
+    void renewToken_shouldReplaceTheTokenTheClientHolds() throws Exception {
         state.write(ZoomAccountState.TOKEN, AccessToken.issued("revoked", System.currentTimeMillis(), 3600));
-        answer("/v2/rooms", 401, "{}");
-        answer("/oauth/token", 200, "{\"access_token\":\"fresh\",\"expires_in\":3600}");
-        answer("/v2/rooms", 401, "{}");
+        String fresh = UUID.randomUUID().toString();
+        answer("/oauth/token", 200, "{\"access_token\":\"" + fresh + "\",\"expires_in\":3600}");
+        answer("/v2/rooms", 200, "{\"rooms\":[]}");
+        client.token();
 
-        assertThrows(FailedLoginException.class, () -> client.get("rooms"));
+        client.renewToken();
+        client.get("rooms");
+
+        assertEquals(List.of("Bearer " + fresh), bearers);
+        assertEquals(fresh, state.read(ZoomAccountState.TOKEN, AccessToken.class).value());
+    }
+
+    @Test
+    void token_shouldKeepATokenPastHalfItsLife_whenTheClientRenewsOnlyAfterARefusal() throws Exception {
+        String held = UUID.randomUUID().toString();
+        state.write(ZoomAccountState.TOKEN, new AccessToken(held, System.currentTimeMillis() - 3_000_000, System.currentTimeMillis() + 600_000));
+        answer("/oauth/token", 200, "{\"access_token\":\"" + UUID.randomUUID() + "\",\"expires_in\":3600}");
+        answer("/v2/rooms", 200, "{\"rooms\":[]}");
+        client.renewOnlyAfterRefusal();
+
+        client.token();
+        client.get("rooms");
+
+        assertEquals(List.of("GET /v2/rooms"), requests, "no renewal for a token past half its life");
+        assertEquals(List.of("Bearer " + held), bearers);
+    }
+
+    @Test
+    void get_shouldKeepTheTokenInTheAccountCacheUntilItExpires() throws Exception {
+        // never 1500 to 1509 s: the old fixed lifetime, five default cycles, is 1500 s
+        int expiresIn = 1_600 + ThreadLocalRandom.current().nextInt(2_000);
+        answer("/oauth/token", 200, "{\"access_token\":\"" + UUID.randomUUID() + "\",\"expires_in\":" + expiresIn + "}");
+        answer("/v2/rooms", 200, "{\"rooms\":[]}");
+
+        client.get("rooms");
+
+        Duration lifetime = cache.lifetime(ZoomAccountState.TOKEN);
+        assertTrue(lifetime.compareTo(Duration.ofSeconds(expiresIn)) <= 0 && lifetime.compareTo(Duration.ofSeconds(expiresIn - 10)) > 0,
+                lifetime.toString());
+    }
+
+    @Test
+    void get_shouldKeepTheTokenAMillisecond_whenItHasAlreadyExpired() throws Exception {
+        answer("/oauth/token", 200, "{\"access_token\":\"" + UUID.randomUUID() + "\",\"expires_in\":0}");
+        answer("/v2/rooms", 200, "{\"rooms\":[]}");
+
+        client.get("rooms");
+
+        assertEquals(Duration.ofMillis(1), cache.lifetime(ZoomAccountState.TOKEN));
+    }
+
+    @Test
+    void destroy_shouldLeaveTheHostsHttpClientOpen_forTheNextCall() throws Exception {
+        givenToken();
+        answer("/v2/rooms", 200, "{\"rooms\":[]}");
+
+        client.destroy();
+        ZoomApiClient next = new ZoomApiClient(settings, state, resources.shared(CloseableHttpClient.class));
+        next.init();
+
+        assertTrue(next.get("rooms").has("rooms"));
     }
 
     @Test
@@ -151,12 +218,28 @@ class ZoomApiClientTest {
     }
 
     @Test
-    void get_shouldRetryAPerSecondLimit_whenNotMetrics() throws Exception {
+    void get_shouldReturnAPerSecond429AfterOneRequest_whenZoomAnswersIt() {
         givenToken();
-        answer("/v2/rooms", 429, "{}");
+        answer("/v2/rooms", 429, "{}", "X-RateLimit-Type", "QPS");
         answer("/v2/rooms", 200, "{\"rooms\":[]}");
 
-        assertTrue(client.get("rooms").has("rooms"));
+        RateLimitedException limited = assertThrows(RateLimitedException.class, () -> client.get("rooms"));
+
+        assertTrue(limited.isPerSecond());
+        assertEquals(ApiUsage.Category.MEDIUM, limited.getCategory());
+        assertEquals(429, limited.getStatusCode());
+        assertEquals(List.of("GET /v2/rooms"), requests);
+    }
+
+    @Test
+    void get_shouldTellA429IsNotPerSecond_whenItsTypeIsADailyLimit() {
+        givenToken();
+        answer("/v2/users/u1", 429, "{}", "X-RateLimit-Type", "Daily-limit");
+
+        RateLimitedException limited = assertThrows(RateLimitedException.class, () -> client.get("users/u1"));
+
+        assertFalse(limited.isPerSecond());
+        assertEquals(ApiUsage.Category.LIGHT, limited.getCategory());
     }
 
     @Test
@@ -193,6 +276,107 @@ class ZoomApiClientTest {
         assertEquals(2, rooms.size());
         assertEquals("b", rooms.get(1).path("room_id").asText());
         assertTrue(requests.stream().anyMatch(request -> request.contains("next_page_token=p2")));
+    }
+
+    @Test
+    void usage_shouldCountTheRequestsByCategory() throws Exception {
+        givenToken();
+        String roomId = UUID.randomUUID().toString();
+        answer("/v2/users/u1", 200, "{}");
+        answer("/v2/users/u2", 200, "{}");
+        answer("/v2/rooms/" + roomId + "/devices", 200, "{}");
+        answer("/v2/metrics/zoomrooms", 200, "{}");
+        answer("/v2/metrics/zoomrooms/" + roomId, 200, "{}");
+
+        client.get("users/u1");
+        client.get("users/u2");
+        client.get("rooms/" + roomId + "/devices");
+        client.get("metrics/zoomrooms?page_size=300");
+        client.get("metrics/zoomrooms/" + roomId);
+
+        ApiUsage usage = client.usage();
+        assertEquals(2, usage.requests(ApiUsage.Category.LIGHT));
+        assertEquals(1, usage.requests(ApiUsage.Category.MEDIUM));
+        assertEquals(1, usage.requests(ApiUsage.Category.RESOURCE_INTENSIVE));
+        assertEquals(1, usage.requests(ApiUsage.Category.HEAVY));
+        assertEquals(0, usage.requests(ApiUsage.Category.TOKEN));
+    }
+
+    @Test
+    void usage_shouldCountA429_whenZoomAnswersIt() throws Exception {
+        givenToken();
+        answer("/v2/rooms", 429, "{}");
+
+        assertThrows(RateLimitedException.class, () -> client.get("rooms"));
+
+        ApiUsage.CategoryUsage medium = client.usage().categories().get(ApiUsage.Category.MEDIUM);
+        assertEquals(1, medium.requests());
+        assertEquals(1, medium.rateLimited());
+    }
+
+    @Test
+    void usage_shouldKeepTheRateLimitHeadersOfTheLastResponse_forItsCategory() throws Exception {
+        givenToken();
+        String remaining = String.valueOf(System.nanoTime() % 60_000);
+        answer("/v2/metrics/zoomrooms", 200, "{}", "X-RateLimit-Remaining", "1");
+        answer("/v2/metrics/zoomrooms", 200, "{}", "X-RateLimit-Category", "Resource-intensive", "X-RateLimit-Type", "Daily-limit",
+                "X-RateLimit-Limit", "60000", "X-RateLimit-Remaining", remaining);
+        answer("/v2/rooms", 200, "{}");
+
+        client.get("metrics/zoomrooms?page_size=300");
+        client.get("metrics/zoomrooms?page_size=300");
+        client.get("rooms");
+
+        ApiUsage usage = client.usage();
+        assertEquals(new ApiUsage.RateLimitHeaders("Resource-intensive", "Daily-limit", "60000", remaining, null),
+                usage.categories().get(ApiUsage.Category.RESOURCE_INTENSIVE).headers());
+        assertEquals(new ApiUsage.RateLimitHeaders(null, null, null, null, null), usage.categories().get(ApiUsage.Category.MEDIUM).headers());
+    }
+
+    @Test
+    void usage_shouldKeepEachHeaderAlreadySeen_whenALaterResponseOfTheCategoryLacksIt() throws Exception {
+        givenToken();
+        String remaining = String.valueOf(System.nanoTime() % 60_000);
+        answer("/v2/rooms", 200, "{}", "X-RateLimit-Category", "Medium", "X-RateLimit-Type", "QPS", "X-RateLimit-Limit", "30",
+                "X-RateLimit-Remaining", "29");
+        answer("/v2/rooms", 200, "{}", "X-RateLimit-Remaining", remaining);
+        answer("/v2/rooms", 200, "{}");
+
+        client.get("rooms");
+        client.get("rooms");
+        client.get("rooms");
+
+        assertEquals(new ApiUsage.RateLimitHeaders("Medium", "QPS", "30", remaining, null),
+                client.usage().categories().get(ApiUsage.Category.MEDIUM).headers());
+    }
+
+    @Test
+    void usage_shouldKeepTheLowestDashboardRemainder_whenAHigherOneArrivesLast() throws Exception {
+        // parallel live-meeting responses arrive in any order: Zoom counted 998 before 999 here
+        givenToken();
+        answer("/v2/metrics/zoomrooms", 200, "{}", "X-RateLimit-Remaining", "1000");
+        answer("/v2/metrics/zoomrooms/r1", 200, "{}", "X-RateLimit-Remaining", "998");
+        answer("/v2/metrics/zoomrooms/r2", 200, "{}", "X-RateLimit-Remaining", "999");
+        answer("/v2/users/u1", 200, "{}", "X-RateLimit-Remaining", "5");
+
+        client.get("metrics/zoomrooms?page_size=300");
+        client.get("metrics/zoomrooms/r1");
+        client.get("metrics/zoomrooms/r2");
+        client.get("users/u1");
+
+        assertEquals(998, client.usage().lowestDashboardRemaining().intValue(), "only Dashboard responses count");
+    }
+
+    @Test
+    void usage_shouldCountTheTokenRequestAsToken_notAsMedium() throws Exception {
+        answer("/oauth/token", 200, "{\"access_token\":\"" + UUID.randomUUID() + "\",\"expires_in\":3600}");
+        answer("/v2/rooms", 200, "{\"rooms\":[]}");
+
+        client.get("rooms");
+
+        ApiUsage usage = client.usage();
+        assertEquals(1, usage.requests(ApiUsage.Category.TOKEN));
+        assertEquals(1, usage.requests(ApiUsage.Category.MEDIUM));
     }
 
     private void givenToken() {

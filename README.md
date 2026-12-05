@@ -32,6 +32,8 @@ the account ID, client ID, client secret and the webhook secret token of the app
 
 The form is described by the adapter itself, so it is always current: every setting, its default, its bounds and its hint come from `ConnectionSettings.descriptors()`,
 the setup steps shown with the form from `META-INF/symphony-dal/cloud-adapters/zoom.yml`. A setting left empty keeps its default; a number below its lower bound is raised to it.
+How many requests run at once is not a connection setting (the former "Parallel room requests" is gone): the adapter runs its room requests on the service's work pool
+and sends them through the service's HTTP client, both sized by the service.
 
 Note: When mentioned request thresholds are reached - this section of the API is not requested anymore. 
 When the Dashboard (metrics) API answers 429, the metrics are not retried at once: the cached metrics are kept, and the metrics are requested again on the next refresh, or, for the daily limit, after the Retry-After time (the next 00:00 GMT when Zoom does not send it).

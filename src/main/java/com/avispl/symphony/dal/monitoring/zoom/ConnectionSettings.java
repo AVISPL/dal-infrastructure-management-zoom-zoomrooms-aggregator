@@ -57,18 +57,15 @@ public final class ConnectionSettings {
             bool("displayAccountSettings", "Account settings (meeting and alert, with controls)", false).advanced().build(),
             SettingDescriptor.builder("excludePropertyGroups", "Leave out room property groups")
                     .hint("Comma-separated: " + USER_DETAILS_GROUP + ", " + CONTROL_SETTINGS_GROUP + ", " + ROOM_DEVICES_GROUP + ".").advanced().build(),
-            number("deviceMetaDataRetrievalTimeout", "Rooms list and account settings refresh, ms", MIN_COOLDOWN_MS,
-                    Duration.ofMinutes(5).toMillis()).build(),
-            number("metricsRetrievalTimeout", "Room metrics refresh, ms", MIN_COOLDOWN_MS, Duration.ofMinutes(1).toMillis()).build(),
+            number("deviceMetaDataRetrievalTimeout", "Rooms list refresh, ms", MIN_COOLDOWN_MS, Duration.ofMinutes(1).toMillis()).build(),
+            number("metricsRetrievalTimeout", "Room metrics refresh, ms", MIN_COOLDOWN_MS, Duration.ofMinutes(5).toMillis()).build(),
             number("liveMeetingDetailsRetrievalTimeout", "Live meeting details refresh, ms", 0, Duration.ofMinutes(1).toMillis()).build(),
             number("roomUserDetailsRetrievalTimeout", "Room user details refresh, ms", MIN_COOLDOWN_MS, Duration.ofHours(1).toMillis()).build(),
-            number("roomSettingsRetrievalTimeout", "Room settings refresh, ms", MIN_COOLDOWN_MS, Duration.ofHours(1).toMillis()).build(),
+            number("roomSettingsRetrievalTimeout", "Room and account settings refresh, ms", MIN_COOLDOWN_MS, Duration.ofHours(1).toMillis()).build(),
             number("roomDevicesRetrievalTimeout", "Room devices refresh, ms", MIN_COOLDOWN_MS, Duration.ofMinutes(10).toMillis()).build(),
             number("roomRequestPageSize", "Rooms and room devices page size", 1, 300).max(300).build(),
             number("roomMetricsPageSize", "Room metrics page size", 1, 300).max(300).build(),
             number("locationRequestPageSize", "Locations page size", 1, 300).max(300).build(),
-            number("executorServiceThreadCount", "Parallel room requests", 1, 8)
-                    .hint("Zoom allows about 20 requests a second on the Light and Medium limits.").build(),
             number("maxErrorLength", "Longest error shown", 1, 300).build(),
             number("maxErrorCount", "Errors listed on the aggregator", 0, 10).build(),
             SettingDescriptor.builder("zoomRoomLocations", "Only rooms in these locations")
@@ -102,6 +99,14 @@ public final class ConnectionSettings {
 
     public String getString(String name) {
         return values.getString(name);
+    }
+
+    /**
+     * A hash of the values of every setting but the secrets.
+     */
+    public int fingerprint() {
+        return DESCRIPTORS.stream().filter(descriptor -> descriptor.getType() != Type.SECRET)
+                .map(descriptor -> descriptor.getName() + "=" + values.getString(descriptor.getName())).toList().hashCode();
     }
 
     public long getLong(String name) {

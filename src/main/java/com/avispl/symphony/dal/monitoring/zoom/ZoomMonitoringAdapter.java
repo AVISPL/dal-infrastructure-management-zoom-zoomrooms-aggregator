@@ -2,10 +2,14 @@
 package com.avispl.symphony.dal.monitoring.zoom;
 
 import java.util.List;
+import java.util.concurrent.Executor;
+
+import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
 
 import com.avispl.symphony.api.dal.cloud.AccountConnector;
 import com.avispl.symphony.api.dal.cloud.AccountController;
 import com.avispl.symphony.api.dal.cloud.AccountPoller;
+import com.avispl.symphony.api.dal.cloud.AdapterResources;
 import com.avispl.symphony.api.dal.cloud.AdapterSettings;
 import com.avispl.symphony.api.dal.cloud.AdapterStatus;
 import com.avispl.symphony.api.dal.cloud.ConnectResult;
@@ -22,6 +26,8 @@ import com.avispl.symphony.cache.api.repository.MapCacheRepository;
 import com.avispl.symphony.dal.monitoring.zoom.api.ZoomApiClient;
 import com.avispl.symphony.dal.monitoring.zoom.connect.ZoomAccountConnector;
 import com.avispl.symphony.dal.monitoring.zoom.control.ZoomSettingsController;
+import com.avispl.symphony.dal.monitoring.zoom.poll.Feeder;
+import com.avispl.symphony.dal.monitoring.zoom.poll.RateLimiter;
 import com.avispl.symphony.dal.monitoring.zoom.poll.ZoomAccountPoller;
 import com.avispl.symphony.dal.monitoring.zoom.state.ZoomAccountState;
 import com.avispl.symphony.dal.monitoring.zoom.webhook.ZoomWebhookReceiver;
@@ -29,9 +35,10 @@ import com.avispl.symphony.dal.monitoring.zoom.webhook.ZoomWebhookReceiver;
 /**
  * ZoomMonitoringAdapter
  * <p>
- * The Zoom Rooms adapter of the cloud monitoring service. The host builds one per call: {@link #open} with the settings and the account
- * cache, one call, {@link #close()}. Nothing outlives the object but what the cache keeps. The operations need a successful {@code open}:
- * the host gives nobody an adapter whose {@code open} failed.
+ * The Zoom Rooms adapter of the cloud monitoring service. The host builds one per call: {@link #open} with the settings, the account
+ * cache and the host's resources, one call, {@link #close()}. Nothing outlives the object but what the cache keeps. The operations need a
+ * successful {@code open}: the host gives nobody an adapter whose {@code open} failed. The per-room requests run on the host's work pool,
+ * paced by Zoom's rate limits, and go through the host's HTTP client; the adapter has no threads or connections of its own.
  *
  * @author Mykola.Matsishin / Symphony Dev Team<br>
  * Created on 2026-12-04
@@ -42,6 +49,7 @@ public class ZoomMonitoringAdapter implements MonitoringAdapter, AccountPoller, 
     private ConnectionSettings settings;
     private ZoomAccountState state;
     private ZoomApiClient api;
+    private Executor workPool;
 
     @Override
     public List<SettingDescriptor> describeSettings() {
@@ -49,11 +57,12 @@ public class ZoomMonitoringAdapter implements MonitoringAdapter, AccountPoller, 
     }
 
     @Override
-    public void open(AdapterSettings values, MapCacheRepository<String, String> accountCache) throws Exception {
+    public void open(AdapterSettings values, MapCacheRepository<String, String> accountCache, AdapterResources resources) throws Exception {
         settings = new ConnectionSettings(values);
         state = new ZoomAccountState(accountCache);
+        workPool = resources.workPool();
         // kept before init, so close() releases a client whose init failed
-        api = new ZoomApiClient(settings, state);
+        api = new ZoomApiClient(settings, state, resources.shared(CloseableHttpClient.class));
         api.init();
     }
 
@@ -67,7 +76,10 @@ public class ZoomMonitoringAdapter implements MonitoringAdapter, AccountPoller, 
 
     @Override
     public PollResult poll(PollScope scope) {
-        return new ZoomAccountPoller(settings, api, state).poll(scope);
+        if (!scope.isAccountLevel()) {
+            api.renewOnlyAfterRefusal();
+        }
+        return new ZoomAccountPoller(settings, api, state, workPool).poll(scope);
     }
 
     @Override
@@ -77,12 +89,12 @@ public class ZoomMonitoringAdapter implements MonitoringAdapter, AccountPoller, 
 
     @Override
     public ConnectResult connect() {
-        return new ZoomAccountConnector(settings, api, state).connect();
+        return new ZoomAccountConnector(settings, api, state, workPool).connect();
     }
 
     @Override
     public AdapterStatus status() {
-        return new ZoomAccountConnector(settings, api, state).status();
+        return new ZoomAccountConnector(settings, api, state, workPool).status();
     }
 
     /**
@@ -91,7 +103,7 @@ public class ZoomMonitoringAdapter implements MonitoringAdapter, AccountPoller, 
     @Override
     public ControlResult control(ControllableProperty property) {
         try {
-            new ZoomSettingsController(api, state).control(property);
+            new ZoomSettingsController(new Feeder(workPool, new RateLimiter(), api), state).control(property);
             return ControlResult.applied();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();

@@ -52,6 +52,15 @@ public final class PropertyNameConstants {
 
     public static final String LIVE_MEETING_GROUP_WARNING = "LiveMeeting#Warning";
 
+    public static final String DASHBOARD_DAILY_REMAINING = "DashboardMetricsDailyRateLimitRemaining";
+    public static final String DASHBOARD_REQUESTS_BY_OTHER_APPS = "DashboardMetricsRequestsByOtherApps(perMin)";
+    public static final String DEGRADATION_LEVEL = "RateLimits#DegradationLevel";
+    public static final String LIGHT_MODE = "RateLimits#LightMode";
+    public static final String MEDIUM_MODE = "RateLimits#MediumMode";
+    public static final String HEAVY_MODE = "RateLimits#HeavyMode";
+    public static final String METRICS_PER_MINUTE_MODE = "RateLimits#MetricsPerMinuteMode";
+    public static final String DASHBOARD_DAILY_MODE = "RateLimits#DashboardDailyMode";
+
     public static final String ROOM_STATUS_GROUP = "RoomStatus#";
     public static final String METRICS_ROOM_STATUS = "Metrics#RoomStatus";
     public static final String METRICS_ISSUES = "Metrics#Issues";
